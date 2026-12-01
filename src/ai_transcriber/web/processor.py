@@ -11,7 +11,11 @@ from ai_transcriber.exporters.txt_exporter import TxtExporter, transcript_to_tex
 from ai_transcriber.exporters.webhook_exporter import create_smart_process_item
 from ai_transcriber.llm.client import LMStudioClient
 from ai_transcriber.llm.errors import endpoint_unavailable
-from ai_transcriber.llm.local_server import get_shared_server, stop_shared_server
+from ai_transcriber.llm.local_server import (
+    get_shared_server,
+    is_shared_server_endpoint,
+    stop_shared_server,
+)
 from ai_transcriber.transcriber.models import Transcript
 from ai_transcriber.utils.runtime import (
     cleanup_memory,
@@ -64,6 +68,7 @@ def _whisperx_service(
         language=options.language,
         hf_token=HF_TOKEN,
         enable_diarization=options.diarization,
+        log=job.log,
     )
 
 
@@ -181,51 +186,55 @@ def _summarize_with_llm(
         elif stage == "final":
             _emit(job, "Building the final summary...")
 
-    try:
-        summary = client.summarize_long(
-            transcript_text,
-            ctx_tokens=LLAMA_CTX,
-            on_progress=_report_parts,
-            **summarize_kwargs,
-        )
-        _emit(job, f"Summary generated with {_redact_url(options.llm_endpoint)}")
-        return summary
-    except Exception as exc:
-        if not endpoint_unavailable(exc):
-            raise
-        _emit(job, f"LLM endpoint {_redact_url(options.llm_endpoint)} failed: {type(exc).__name__}")
-        _emit(job, "Selecting local summary model for available RAM...")
-        _set(job, "Preparing bundled LLM (download if needed)", 86)
-        _emit(
-            job,
-            "Preparing local llama.cpp model "
-            "(first run downloads the model)...",
-        )
+    if not is_shared_server_endpoint(options.llm_endpoint):
+        try:
+            summary = client.summarize_long(
+                transcript_text,
+                ctx_tokens=options.llm_context or LLAMA_CTX,
+                on_progress=_report_parts,
+                **summarize_kwargs,
+            )
+            _emit(job, f"Summary generated with {_redact_url(options.llm_endpoint)}")
+            return summary
+        except Exception as exc:
+            if not endpoint_unavailable(exc):
+                raise
+            _emit(job, f"LLM endpoint {_redact_url(options.llm_endpoint)} failed: {type(exc).__name__}")
 
-        last_logged = {"decile": -1}
+    _emit(job, "Selecting local summary model for available RAM...")
+    _set(job, "Preparing bundled LLM (download if needed)", 86)
+    _emit(
+        job,
+        "Preparing local llama.cpp model "
+        "(first run downloads the model)...",
+    )
 
-        def _llm_progress(percent: float) -> None:
-            _set(job, "Preparing bundled LLM (download if needed)", 86 + int(percent * 0.10))
-            decile = int(percent // 5)
-            if decile != last_logged["decile"]:
-                last_logged["decile"] = decile
-                _emit(job, f"Local LLM preparation: {percent:.0f}%")
+    last_logged = {"decile": -1}
 
-        server = get_shared_server(log=job.log, on_progress=_llm_progress)
-        _set(job, "Generating summary", 96)
-        fallback = LMStudioClient(
-            base_url=server.base_url,
-            model=server.model_name,
-            api_key="lm-studio",
-        )
-        summary = fallback.summarize_long(
-            transcript_text,
-            ctx_tokens=server.ctx_size,
-            on_progress=_report_parts,
-            **summarize_kwargs,
-        )
-        _emit(job, f"Summary generated with bundled {server.model_name}")
-        return summary
+    def _llm_progress(percent: float) -> None:
+        _set(job, "Preparing bundled LLM (download if needed)", 86 + int(percent * 0.10))
+        decile = int(percent // 5)
+        if decile != last_logged["decile"]:
+            last_logged["decile"] = decile
+            _emit(job, f"Local LLM preparation: {percent:.0f}%")
+
+    server = get_shared_server(
+        log=job.log, on_progress=_llm_progress, ctx_size=options.llm_context,
+    )
+    _set(job, "Generating summary", 96)
+    fallback = LMStudioClient(
+        base_url=server.base_url,
+        model=server.model_name,
+        api_key="lm-studio",
+    )
+    summary = fallback.summarize_long(
+        transcript_text,
+        ctx_tokens=server.ctx_size,
+        on_progress=_report_parts,
+        **summarize_kwargs,
+    )
+    _emit(job, f"Summary generated with bundled {server.model_name}")
+    return summary
 
 
 def format_duration(seconds: float) -> str:

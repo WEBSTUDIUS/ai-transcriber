@@ -2,7 +2,7 @@ import os
 from typing import Callable
 
 import httpx
-from openai import OpenAI
+from openai import APITimeoutError, OpenAI
 
 from ai_transcriber.config import DEFAULT_LMSTUDIO_BASE_URL, LLAMA_CTX
 from ai_transcriber.llm.prompts import (
@@ -11,12 +11,21 @@ from ai_transcriber.llm.prompts import (
     MEETING_SUMMARY_PROMPT,
 )
 
-# Conservative budget for long transcripts: keep every prompt comfortably
-# inside the context window so the generated summary is never cut off.
+# Estimates used to size transcript chunks before sending them to the model.
 CHARS_PER_TOKEN = 2.5
 RESERVED_OUTPUT_TOKENS = int(os.getenv("LLM_MAX_OUTPUT_TOKENS", "2000"))
-CHUNK_OUTPUT_TOKENS = 1000
+CHUNK_OUTPUT_TOKENS = int(os.getenv("LLM_CHUNK_OUTPUT_TOKENS", "1000"))
 TEMPLATE_OVERHEAD_TOKENS = 300
+MIN_CHUNK_CHARS = 1000
+
+
+class SummaryOutputLimit(ValueError):
+    """The model stopped before completing the summary."""
+
+
+def _chunk_output_budget(context: int) -> int:
+    # Allow two intermediate summaries plus a retry of the merge to fit.
+    return min(CHUNK_OUTPUT_TOKENS, max(1, (context - TEMPLATE_OVERHEAD_TOKENS) // 6))
 
 
 def split_transcript(text: str, max_chars: int) -> list[str]:
@@ -95,6 +104,9 @@ class LMStudioClient:
             text: str,
             prompt_type: str,
             custom_prompt: str | None = None,
+        *,
+        ctx_tokens: int | None = None,
+        fit_report_to_context: bool = False,
     ) -> str:
 
         if self.model is None:
@@ -112,34 +124,74 @@ class LMStudioClient:
         else:
             prompt = MEETING_SUMMARY_PROMPT.format(text=text)
 
-        response = self.client.chat.completions.create(
-            model=self.model,
-            temperature=0.2,
-            max_tokens=CHUNK_OUTPUT_TOKENS if prompt_type == "chunk" else RESERVED_OUTPUT_TOKENS,
-            stream=False,
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "Ты анализируешь рабочие встречи."
-                    )
-                },
-                {
-                    "role": "user",
-                    "content": prompt,
-                }
-            ],
+        messages = [
+            {"role": "system", "content": "Ты анализируешь рабочие встречи."},
+            {"role": "user", "content": prompt},
+        ]
+        context = ctx_tokens or self.context_tokens
+        initial_budget = (
+            _chunk_output_budget(context) if prompt_type == "chunk" else RESERVED_OUTPUT_TOKENS
         )
+        if fit_report_to_context:
+            estimated_prompt_tokens = int(
+                sum(len(message["content"]) for message in messages) / CHARS_PER_TOKEN
+            )
+            initial_budget = max(
+                initial_budget,
+                context - estimated_prompt_tokens - TEMPLATE_OVERHEAD_TOKENS,
+            )
+        output_budget = initial_budget
+        client = self.client.with_options(max_retries=0) if fit_report_to_context else self.client
+        for attempt in range(2):
+            response = client.chat.completions.create(
+                model=self.model,
+                temperature=0.2,
+                max_tokens=output_budget,
+                stream=False,
+                messages=messages,
+            )
+            if not getattr(response, "choices", None):
+                raise ValueError("LLM returned no completion choices")
+            choice = response.choices[0]
+            if choice.finish_reason != "length" or attempt == 1:
+                break
 
-        if not getattr(response, "choices", None):
-            raise ValueError("LLM returned no completion choices")
-        choice = response.choices[0]
+            prompt_tokens = getattr(getattr(response, "usage", None), "prompt_tokens", None)
+            if not isinstance(prompt_tokens, int) or prompt_tokens <= 0:
+                prompt_tokens = int(sum(len(message["content"]) for message in messages) / CHARS_PER_TOKEN)
+            retry_budget = context - prompt_tokens - 32
+            if not fit_report_to_context:
+                retry_budget = min(2 * initial_budget, retry_budget)
+            if retry_budget <= output_budget:
+                break
+            output_budget = retry_budget
+
         if choice.finish_reason == "length":
-            raise ValueError("Summary reached the output token limit; use a shorter transcript or larger output budget")
+            stage = "Intermediate summary" if prompt_type == "chunk" else "Final summary"
+            raise SummaryOutputLimit(
+                f"{stage} reached the output token limit "
+                f"({output_budget} tokens). Request a more concise summary "
+                "or increase the model context and output budget."
+            )
         content = getattr(getattr(choice, "message", None), "content", None)
         if not isinstance(content, str) or not content.strip():
             raise ValueError("LLM returned an empty summary")
         return content
+
+    def _summarize_chunk(self, text: str, context: int) -> list[str]:
+        try:
+            return [self.summarize(text, prompt_type="chunk", ctx_tokens=context)]
+        except SummaryOutputLimit:
+            if len(text) <= MIN_CHUNK_CHARS:
+                raise
+
+        # Keep both halves in order. A truncated answer never enters the merge.
+        return [
+            summary
+            for part in split_transcript(text, len(text) // 2)
+            if part.strip()
+            for summary in self._summarize_chunk(part, context)
+        ]
 
     def summarize_long(
         self,
@@ -162,13 +214,24 @@ class LMStudioClient:
         budget_chars = int(max(budget_tokens, 1000) * CHARS_PER_TOKEN)
 
         if len(text) <= budget_chars:
-            return self.summarize(
-                text,
-                prompt_type=prompt_type,
-                custom_prompt=custom_prompt,
-            )
+            try:
+                return self.summarize(
+                    text,
+                    prompt_type=prompt_type,
+                    custom_prompt=custom_prompt,
+                    ctx_tokens=ctx,
+                )
+            except SummaryOutputLimit:
+                if len(text) <= MIN_CHUNK_CHARS:
+                    raise
 
-        chunks = split_transcript(text, budget_chars)
+        # Leave room to retry intermediate summaries with a larger response.
+        chunk_output = _chunk_output_budget(ctx)
+        chunk_budget_tokens = ctx - 2 * chunk_output - TEMPLATE_OVERHEAD_TOKENS
+        chunk_budget_chars = int(max(chunk_budget_tokens, 1000) * CHARS_PER_TOKEN)
+        # Timestamped transcripts can tokenize more densely than ordinary prose.
+        map_chars = min(budget_chars, chunk_budget_chars, int(ctx * CHARS_PER_TOKEN / 2))
+        chunks = split_transcript(text, map_chars)
         total = len(chunks)
         if on_progress:
             on_progress(0, total, "map")
@@ -177,14 +240,15 @@ class LMStudioClient:
         for index, chunk in enumerate(chunks, start=1):
             if on_progress:
                 on_progress(index, total, "map")
-            summaries.append(self.summarize(chunk, prompt_type="chunk"))
+            if chunk.strip():
+                summaries.extend(self._summarize_chunk(chunk, ctx))
 
-        est_summary_chars = int(CHUNK_OUTPUT_TOKENS * CHARS_PER_TOKEN)
+        est_summary_chars = max(1, int(chunk_output * CHARS_PER_TOKEN))
         # group_size минимум 2: при group_size=1 reduce не уменьшает
         # число саммари и while len>1 крутится вечно.
-        group_size = max(2, budget_chars // (2 * est_summary_chars))
+        group_size = max(2, min(budget_chars, chunk_budget_chars) // (2 * est_summary_chars))
 
-        while len(summaries) > 1:
+        while len(summaries) > 1 and len("\n\n".join(summaries)) > map_chars:
             groups = [
                 summaries[i:i + group_size]
                 for i in range(0, len(summaries), group_size)
@@ -198,7 +262,10 @@ class LMStudioClient:
                 if on_progress:
                     on_progress(index, len(groups), "reduce")
                 combined = "\n\n".join(group)
-                merged.append(self.summarize(combined, prompt_type="chunk"))
+                try:
+                    merged.append(self.summarize(combined, prompt_type="chunk", ctx_tokens=ctx))
+                except SummaryOutputLimit:
+                    merged.extend(group)
             # Страховка: если merge не уменьшил число — выходим.
             if len(merged) >= len(summaries):
                 summaries = merged
@@ -207,8 +274,33 @@ class LMStudioClient:
 
         if on_progress:
             on_progress(1, 1, "final")
+        notes = "\n\n".join(summaries)
+        if len(notes) <= map_chars:
+            try:
+                return self._render_report(notes, prompt_type, custom_prompt, ctx)
+            except (SummaryOutputLimit, APITimeoutError):
+                pass
+
+        # Preserve every completed note if a single report exceeds the budget.
+        return "# Саммари по частям\n\n" + "\n\n".join(
+            f"## Часть {index}\n\n{summary}"
+            for index, summary in enumerate(summaries, start=1)
+        )
+
+    def _render_report(
+        self, notes: str, prompt_type: str, custom_prompt: str | None, context: int,
+    ) -> str:
+        template = custom_prompt or (
+            CALL_SUMMARY_PROMPT if prompt_type == "call" else MEETING_SUMMARY_PROMPT
+        )
+
+        concise = template + (
+            "\n\nУмести весь отчёт в короткий ответ. Сохрани структуру и факты. "
+            "Пиши телеграфным стилем, по одной короткой строке на пункт. "
+            "Убирай повторы, цитаты, вводные фразы и пояснения, которые не меняют смысла. "
+            "Никаких рассуждений перед отчётом."
+        )
         return self.summarize(
-            "\n\n".join(summaries),
-            prompt_type=prompt_type,
-            custom_prompt=custom_prompt,
+            notes, prompt_type=prompt_type, custom_prompt=concise, ctx_tokens=context,
+            fit_report_to_context=True,
         )

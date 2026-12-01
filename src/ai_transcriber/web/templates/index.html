@@ -105,6 +105,15 @@
                 <textarea id="custom_prompt" placeholder="Используется только для custom..."></textarea>
 
                 <div id="localModelPlan" class="alert info" aria-live="polite"></div>
+                <label for="llm_context">Контекстное окно LLM</label>
+                <select id="llm_context">
+                    {% for size in llm_context_options %}
+                    <option value="{{ size }}" {% if config.llm_context == size %}selected{% endif %}>
+                        {{ "Авто (LLAMA_CTX)" if size == "auto" else "{:,}".format(size|int).replace(",", " ") ~ " токенов" }}
+                    </option>
+                    {% endfor %}
+                </select>
+                <p class="hint">Для внешнего LLM укажи размер окна, заданный в его настройках.</p>
                 <label for="llm_endpoint">LLM endpoint</label>
                 <input id="llm_endpoint" placeholder="http://127.0.0.1:1234/v1">
 
@@ -170,6 +179,6 @@
     window.INITIAL_CONFIG = {{ config | tojson }};
     window.AVAILABLE_SEND_ENDPOINTS = {{ send_endpoints | tojson }};
 </script>
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v={{ app_js_version }}"></script>
 </body>
 </html>

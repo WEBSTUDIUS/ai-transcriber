@@ -71,7 +71,7 @@ Existing `.txt` transcripts skip transcription and go straight to summary/send.
 | **Hugging Face token** | only for the WhisperX backend / diarization (optional) |
 | **LM Studio** | only for summaries (optional, any OpenAI-compatible server works) |
 
-> Hardware is auto-detected at startup: NVIDIA **CUDA** > Apple Silicon **MPS** > **CPU**. You can pin a device explicitly (see [Device & compute type](#device--compute-type)).
+> Hardware is auto-detected at startup. Macs with up to 16 GiB of unified memory use CPU by default. You can pin a device explicitly (see [Device & compute type](#device--compute-type)).
 
 ---
 
@@ -191,7 +191,7 @@ The CLI writes `transcript.json` and `transcript.txt` next to the source file, a
 
 | Option | Short | Default | Description |
 |---|---|---|---|
-| `--model` | `-m` | `large-v3-turbo` | Whisper model (see [Models](#models)). |
+| `--model` | `-m` | `small` on Apple Silicon with up to 16 GiB, otherwise `large-v3-turbo` | Whisper model (see [Models](#models)). |
 | `--prompt` | `-p` | `meeting` | Summary prompt type: `meeting` or `call`. |
 | `--language` | `-l` | auto | Language code, e.g. `ru`, `en`. Omit for auto-detect. |
 | `--output` | `-o` | next to source | Base path for the `.txt` and `.json` outputs. |
@@ -264,7 +264,7 @@ data/
 
 ## Models
 
-The default model is `large-v3-turbo` — the recommended choice: near-`large-v3` accuracy at roughly 8× lower compute.
+Apple Silicon Macs with up to 16 GiB default to `small`. Other machines default to `large-v3-turbo`. You can select a different model.
 
 | Model | Params | When to use |
 |---|---|---|
@@ -273,13 +273,12 @@ The default model is `large-v3-turbo` — the recommended choice: near-`large-v3
 | `small` | 244M | Good accuracy / speed trade-off. |
 | `medium` | 769M | Better accuracy, more RAM needed. |
 | `large-v3` | 1550M | Best accuracy; heavy (needs a strong machine). |
-| `large-v3-turbo` | ~809M | **Default.** Best accuracy-per-cost, recommended. |
+| `large-v3-turbo` | ~809M | Near-`large-v3` accuracy at lower compute cost. |
 
 Notes:
 
 - Models are downloaded **once** on first use into the Hugging Face cache (`~/.cache/huggingface`) and then reused.
 - Transcribing in a specific language (`--language ru`) is faster and more accurate than auto-detect.
-- On a 16 GB machine, stick to `large-v3-turbo` with `int8`; reserve `large-v3` for CPU/CUDA machines with plenty of memory.
 
 ---
 
@@ -298,12 +297,12 @@ The **Web UI** exposes a `Device` dropdown; values shown depend on your hardware
 
 ### Apple Silicon (MPS) memory management
 
-MPS uses the Mac's **unified memory**, which is shared with the OS — long files easily exhaust it. To keep things stable:
+MPS uses the Mac's unified memory. The `int8` option applies to speech recognition. WhisperX uses separate models for alignment and diarization.
 
-- Models are loaded **one at a time** and released (with `gc.collect()` + `torch.mps.empty_cache()`) between stages: ASR → alignment → diarization.
-- Tasks are serialized so two pipelines never run at once.
-- In `auto` mode, files longer than `MPS_LONG_FILE_THRESHOLD_SECONDS` (default **600 s = 10 min**) automatically run on CPU instead of MPS to avoid OOM. Set the variable to `0` to disable the fallback, or pick **CPU + MPS explicitly** in the UI if you want MPS regardless of file length.
-- Diarization is off by default in the Web UI; enable it only for short files on MPS.
+- On Apple Silicon with up to 16 GiB, `auto` runs all stages on CPU. The app releases each WhisperX model before loading the next one.
+- On Apple Silicon with more memory, `auto` uses CPU for files longer than `MPS_LONG_FILE_THRESHOLD_SECONDS` (default 600 seconds). A value of `0` disables this duration check.
+- If MPS runs out of memory, WhisperX retries the failed stage on CPU and runs subsequent stages on CPU. This also applies when you select **CPU + MPS** in the UI.
+- The web server processes one job at a time. Diarization is off by default in the Web UI.
 
 ---
 
@@ -452,7 +451,7 @@ data/                        # runtime data (uploads, outputs, config) — git-i
 
 | Symptom | Fix |
 |---|---|
-| `MPS backend out of memory` | Use `auto`/`cpu` for long files, keep diarization off, set `MPS_LONG_FILE_THRESHOLD_SECONDS`, or pick **CPU + MPS** only for short files. |
+| `MPS backend out of memory` | WhisperX retries the failed stage on CPU. Choose **CPU** to start there directly. |
 | WhisperX backend error / diarization skips silently | `HF_TOKEN` missing or terms not accepted for `pyannote/speaker-diarization-community-1`. |
 | `ffmpeg` / `ffprobe` not found | Install FFmpeg or set `FFMPEG_DLL_PATH` (Windows). |
 | Summary step fails | Start LM Studio (or point `LLM endpoint` at your own OpenAI-compatible server). |

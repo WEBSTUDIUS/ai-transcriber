@@ -12,6 +12,7 @@ import time
 import zipfile
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlsplit
 
 import requests
 from rich.console import Console
@@ -27,6 +28,7 @@ from rich.progress import (
 
 from ai_transcriber.config import (
     LLAMA_CACHE_DIR,
+    LLAMA_CTX,
     LLAMA_GPU_LAYERS,
     LLAMA_PORT,
     LLAMA_KV_CACHE_TYPE,
@@ -152,12 +154,19 @@ class LocalLLMServer:
     def _check_memory(self) -> None:
         if self.selection.mode == 'manual':
             return
-        available = detect_memory()
-        if available is None or memory_budget(available) < self.selection.profile.required_gib * GIB:
+        memory = detect_memory()
+        budget = memory_budget(memory)
+        if memory is None:
             raise RuntimeError(
-                f"Недостаточно доступной RAM для {self.selection.profile.label}. "
-                f"Нужен бюджет {self.selection.profile.required_gib:.1f} ГиБ. "
-                "Закройте лишние программы и повторите запуск."
+                f"Не удалось измерить доступную RAM при запуске локальной модели "
+                f"(контекст {self.ctx_size} токенов)."
+            )
+        if budget < self.selection.profile.required_gib * GIB:
+            raise RuntimeError(
+                f"{self.selection.profile.label}, контекст {self.ctx_size} токенов. "
+                f"Бюджет RAM при запуске {budget / GIB:.2f} ГиБ, "
+                f"требуется {self.selection.profile.required_gib:.2f} ГиБ. "
+                "Уменьшите контекстное окно или освободите память."
             )
 
     def _log(self, message: str) -> None:
@@ -598,6 +607,7 @@ def get_shared_server(
     console: Console | None = None,
     log: Callable[[str], None] | None = None,
     on_progress: Callable[[float], None] | None = None,
+    ctx_size: int | None = None,
 ) -> LocalLLMServer:
     """
     Return the process-wide llama.cpp server, downloading/starting it
@@ -605,11 +615,16 @@ def get_shared_server(
     """
     global _shared_server
     with _shared_lock:
+        context = ctx_size if ctx_size is not None else LLAMA_CTX
+        if _shared_server is not None and _shared_server.ctx_size != context:
+            _shared_server.stop()
+            _shared_server = None
         if _shared_server is None:
             server = LocalLLMServer(
                 console=console,
                 log=log,
                 on_progress=on_progress,
+                ctx_size=context,
             )
             try:
                 server.prepare_and_start()
@@ -620,16 +635,30 @@ def get_shared_server(
         return _shared_server
 
 
-def local_model_status() -> dict:
+def is_shared_server_endpoint(base_url: str) -> bool:
     server = _shared_server
-    if server is not None:
+    if server is None:
+        return False
+    url = urlsplit(base_url)
+    return (
+        url.scheme == "http"
+        and url.hostname in ("localhost", "127.0.0.1")
+        and url.port == server.port
+        and url.path.rstrip("/") == "/v1"
+    )
+
+
+def local_model_status(ctx_size: int | None = None) -> dict:
+    server = _shared_server
+    context = ctx_size if ctx_size is not None else LLAMA_CTX
+    if server is not None and server.ctx_size == context:
         data = server.selection.as_dict()
         memory = detect_memory()
         data.update(loaded=True, fits=True,
                     available_gib=round(memory.available / GIB, 2) if memory else None,
                     reason='Локальная модель уже загружена и используется.')
         return data
-    return {**configured_selection().as_dict(), 'loaded': False}
+    return {**configured_selection(context=context).as_dict(), 'loaded': False}
 
 
 def stop_shared_server() -> bool:

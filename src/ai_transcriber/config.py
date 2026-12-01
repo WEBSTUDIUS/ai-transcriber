@@ -17,15 +17,14 @@ if os.name == "nt":
         os.add_dll_directory(ffmpeg_path)
 
 import torch
+from ai_transcriber.utils.runtime import detect_runtime, use_low_memory_mode
 
 HF_TOKEN = os.getenv("HF_TOKEN")
 
-DEFAULT_MODEL = "large-v3-turbo"
+DEFAULT_DEVICE, DEFAULT_TORCH_DEVICE, DEFAULT_COMPUTE_TYPE = detect_runtime()
+DEFAULT_MODEL = "small" if use_low_memory_mode() else "large-v3-turbo"
 
 if torch.cuda.is_available():
-    DEFAULT_DEVICE = "cuda"
-    DEFAULT_TORCH_DEVICE = "cuda"
-    DEFAULT_COMPUTE_TYPE = "float16"
     # Ограничение VRAM только по явному запросу: импорт не должен
     # резать память для любого `cli --help` / `doctor`.
     _frac = os.getenv("CUDA_MEM_FRACTION", "").strip()
@@ -34,14 +33,6 @@ if torch.cuda.is_available():
             torch.cuda.set_per_process_memory_fraction(float(_frac))
         except Exception:
             pass
-elif torch.backends.mps.is_available():
-    DEFAULT_DEVICE = "cpu"
-    DEFAULT_TORCH_DEVICE = "mps"
-    DEFAULT_COMPUTE_TYPE = "int8"
-else:
-    DEFAULT_DEVICE = "cpu"
-    DEFAULT_TORCH_DEVICE = "cpu"
-    DEFAULT_COMPUTE_TYPE = "int8"
 
 DEFAULT_LANGUAGE: str | None = None
 DEFAULT_LMSTUDIO_BASE_URL = "http://localhost:1234/v1"

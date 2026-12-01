@@ -2,6 +2,7 @@ from faster_whisper import WhisperModel
 
 from ai_transcriber.config import DEFAULT_COMPUTE_TYPE, DEFAULT_DEVICE, DEFAULT_MODEL
 from ai_transcriber.transcriber.models import Transcript, TranscriptSegment
+from ai_transcriber.utils.runtime import use_low_memory_mode
 
 _model_cache: dict[str, WhisperModel] = {}
 
@@ -31,7 +32,8 @@ class Transcriber:
     ) -> None:
 
         cache_key = f"{model_name}:{device}:{compute_type}"
-        if cache_key in _model_cache:
+        cache_enabled = not use_low_memory_mode()
+        if cache_enabled and cache_key in _model_cache:
             self._model = _model_cache[cache_key]
         else:
             self._model = WhisperModel(
@@ -40,13 +42,10 @@ class Transcriber:
                 compute_type=compute_type,
             )
             # Bound the cache: evict oldest entry instead of growing forever.
-            if len(_model_cache) >= MAX_CACHED_MODELS:
-                oldest = next(iter(_model_cache))
-                try:
-                    del _model_cache[oldest]
-                except Exception:
-                    pass
-            _model_cache[cache_key] = self._model
+            if cache_enabled:
+                if len(_model_cache) >= MAX_CACHED_MODELS:
+                    del _model_cache[next(iter(_model_cache))]
+                _model_cache[cache_key] = self._model
 
         self._language = language
         self._beam_size = beam_size

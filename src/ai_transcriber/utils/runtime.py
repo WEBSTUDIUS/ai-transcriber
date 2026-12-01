@@ -1,6 +1,9 @@
 import gc
 import os
+import platform
+from functools import lru_cache
 
+import psutil
 import torch
 
 #
@@ -11,6 +14,15 @@ import torch
 MPS_LONG_FILE_THRESHOLD_SECONDS = float(
     os.getenv("MPS_LONG_FILE_THRESHOLD_SECONDS", "600")
 )
+
+@lru_cache(maxsize=1)
+def use_low_memory_mode() -> bool:
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        return False
+    try:
+        return psutil.virtual_memory().total <= 16 * 1024**3
+    except OSError:
+        return True
 
 
 def detect_runtime() -> tuple[str, str, str]:
@@ -28,7 +40,7 @@ def detect_runtime() -> tuple[str, str, str]:
             "float16",
         )
 
-    if torch.backends.mps.is_available():
+    if torch.backends.mps.is_available() and not use_low_memory_mode():
         return (
             "cpu",
             "mps",
@@ -55,9 +67,8 @@ def resolve_runtime(
         mps   — ASR on CPU, alignment/diarization on Apple Silicon MPS
         cuda  — everything on NVIDIA CUDA
 
-    In "auto" mode long recordings fall back to CPU on MPS machines to
-    avoid unified-memory exhaustion. An explicit "mps" choice is always
-    honored, even for long files.
+    In "auto" mode Apple Silicon Macs with up to 16 GiB and long recordings
+    on larger MPS machines use CPU. An explicit "mps" choice starts on MPS.
     """
     choice = (device or "auto").strip().lower()
 
