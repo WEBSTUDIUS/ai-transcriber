@@ -77,3 +77,6 @@ htmlcov/
 *.sqlite
 *.sqlite3
 *.db
+
+# Generated CLI summaries can contain private meeting content.
+SUMMARY_OF_*.md

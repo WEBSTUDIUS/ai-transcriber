@@ -6,6 +6,7 @@ import os
 import shutil
 import tempfile
 import threading
+from hashlib import sha256
 from pathlib import Path
 
 import httpx
@@ -30,6 +31,7 @@ from .processor import process_job
 
 
 BASE_DIR = Path(__file__).resolve().parent
+APP_JS_VERSION = sha256((BASE_DIR / "static" / "app.js").read_bytes()).hexdigest()[:12]
 DATA_DIR = Path(os.getenv("AI_TRANSCRIBER_DATA_DIR", str(BASE_DIR.parent.parent.parent / "data"))).expanduser()
 UPLOAD_DIR = DATA_DIR / "web_uploads"
 OUTPUT_DIR = DATA_DIR / "web_outputs"
@@ -75,6 +77,7 @@ DEFAULT_CONFIG = {
     "llm_endpoint": DEFAULT_LMSTUDIO_BASE_URL,
     "llm_model": "",
     "llm_model_custom": "",
+    "llm_context": "auto",
     "send_endpoint": "",
     "transcribe": True,
     "diarization": False,
@@ -85,6 +88,13 @@ DEFAULT_CONFIG = {
 }
 
 CONFIG_KEYS = set(DEFAULT_CONFIG.keys())
+LLM_CONTEXT_OPTIONS = ("auto", "4096", "8192", "12288", "16384", "32768")
+
+
+def _parse_llm_context(value: str) -> int | None:
+    if value not in LLM_CONTEXT_OPTIONS:
+        raise HTTPException(status_code=400, detail="Invalid LLM context window")
+    return None if value == "auto" else int(value)
 
 # Защита от SSRF: блокируем облачные метаданные и локальные трюки.
 BLOCKED_LLM_HOSTS = {
@@ -137,6 +147,8 @@ def _sanitize_config_payload(payload: dict) -> dict:
     for key in ("transcribe", "diarization", "summary", "send", "normalize", "unload_model"):
         if key in clean and not isinstance(clean[key], bool):
             raise HTTPException(status_code=400, detail=f"Invalid value for {key}")
+    if "llm_context" in clean:
+        _parse_llm_context(clean["llm_context"])
     return clean
 
 
@@ -144,6 +156,7 @@ WEBHOOK_ENV_VARS = {
     "it_task": "WEBHOOK_IT_TASK",
     "hr": "WEBHOOK_HR",
     "call_track": "WEBHOOK_CALL_TRACK",
+    "custom_webhook": "WEBHOOK_CUSTOM",
 }
 
 
@@ -182,15 +195,25 @@ def load_config() -> dict:
     try:
         data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
         config = {**DEFAULT_CONFIG, **_sanitize_config_payload(data)}
-        for name, env_var in WEBHOOK_ENV_VARS.items():
-            if config["send_endpoint"] and config["send_endpoint"] == os.getenv(env_var):
-                config["send_endpoint"] = name
+        config["send_endpoint"] = _persisted_send_endpoint(config["send_endpoint"])
         return config
     except Exception:
         return DEFAULT_CONFIG.copy()
 
 
+def _persisted_send_endpoint(endpoint: str) -> str:
+    endpoint = endpoint.strip()
+    if endpoint in WEBHOOK_ENV_VARS:
+        return endpoint
+    for name, env_var in WEBHOOK_ENV_VARS.items():
+        if endpoint and endpoint == os.getenv(env_var, "").strip():
+            return name
+    # Manual URLs are valid for the current job, but never saved to preferences.
+    return ""
+
+
 def save_config(data: dict) -> None:
+    data = {**data, "send_endpoint": _persisted_send_endpoint(data.get("send_endpoint", ""))}
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     # Unique temporary files avoid collisions between concurrent saves.
     with _config_lock:
@@ -259,15 +282,18 @@ async def index(request: Request):
             "config": cfg,
             "send_endpoints": available_send_endpoints(),
             "devices": available_devices(),
-            "local_model": local_model_status(),
+            "local_model": local_model_status(_parse_llm_context(cfg["llm_context"])),
+            "llm_context_options": LLM_CONTEXT_OPTIONS,
+            "app_js_version": APP_JS_VERSION,
         },
     )
 
 
 @app.get("/api/llm/models")
-async def llm_models(base_url: str = DEFAULT_LMSTUDIO_BASE_URL):
+async def llm_models(base_url: str = DEFAULT_LMSTUDIO_BASE_URL, llm_context: str = "auto"):
     """List models served by the LLM endpoint (OpenAI-compatible /models)."""
     safe_base = _validate_llm_base_url(base_url)
+    context_tokens = _parse_llm_context(llm_context)
     url = f"{safe_base}/models"
     try:
         async with httpx.AsyncClient(timeout=5) as client:
@@ -287,15 +313,15 @@ async def llm_models(base_url: str = DEFAULT_LMSTUDIO_BASE_URL):
         raise
     except Exception as exc:
         # Не светим внутренности: короткое сообщение без URL/трейса.
-        local = local_model_status()
+        local = local_model_status(context_tokens)
         return {"models": [], "error": f"LLM endpoint unreachable: {type(exc).__name__}",
                 "fallback_model": local["model"], "fallback_ready": local["fits"],
                 "fallback_reason": local["reason"]}
 
 
 @app.get("/api/local-model")
-async def get_local_model():
-    return local_model_status()
+async def get_local_model(llm_context: str = "auto"):
+    return local_model_status(_parse_llm_context(llm_context))
 
 
 @app.get("/api/config")
@@ -359,9 +385,11 @@ async def create_job(
     llm_endpoint: str = Form(DEFAULT_LMSTUDIO_BASE_URL),
     llm_model: str = Form(""),
     llm_model_custom: str = Form(""),
+    llm_context: str = Form("auto"),
     send_endpoint: str = Form(""),
     unload_model: bool = Form(True),
 ):
+    context_tokens = _parse_llm_context(llm_context)
     if model not in AVAILABLE_MODELS:
         raise HTTPException(status_code=400, detail=f"Unknown model: {model}")
 
@@ -498,6 +526,7 @@ async def create_job(
         custom_prompt=(custom_prompt or "").strip() or None,
         llm_endpoint=(llm_endpoint or "").strip() or DEFAULT_LMSTUDIO_BASE_URL,
         llm_model=resolved_llm_model,
+        llm_context=context_tokens,
         unload_model=unload_model,
         send_endpoint=resolved_send_endpoint or None,
     )
@@ -513,6 +542,7 @@ async def create_job(
         "llm_endpoint": llm_endpoint,
         "llm_model": resolved_llm_model or "",
         "llm_model_custom": (llm_model_custom or "").strip(),
+        "llm_context": llm_context,
         "send_endpoint": send_endpoint,
         "transcribe": transcribe,
         "diarization": diarization,

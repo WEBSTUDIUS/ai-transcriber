@@ -8,7 +8,7 @@ const startButton = $("start");
 const configKeys = [
     "backend", "device", "model", "language", "compute_type",
     "summary_prompt_type", "custom_prompt",
-    "llm_endpoint", "llm_model", "llm_model_custom", "send_endpoint",
+    "llm_endpoint", "llm_model", "llm_model_custom", "llm_context", "send_endpoint",
     "transcribe", "diarization", "summary", "send", "normalize",
     "unload_model"
 ];
@@ -182,20 +182,33 @@ function populateSendEndpoints() {
 function renderLocalModel(plan) {
     const box = $("localModelPlan");
     if (!box || !plan) return;
-    const budgetLabel = plan.loaded ? "бюджет при старте" : "бюджет";
+    const budgetLabel = plan.loaded ? "бюджет при старте" : "текущий бюджет";
     const memory = plan.total_gib == null
         ? "RAM не определена"
         : `RAM ${plan.total_gib} ГиБ · доступно ${plan.available_gib} ГиБ · ${budgetLabel} ${plan.budget_gib} ГиБ`;
     const mode = plan.mode === "auto" ? "Автовыбор" : "Ручной выбор";
     box.className = `alert ${plan.fits ? "info" : "error"}`;
-    box.textContent = `${mode} локального саммари: ${plan.label}. ${memory}. Контекст ${plan.context}. ${plan.reason}`;
+    const status = plan.loaded ? plan.reason
+        : plan.total_gib == null ? plan.reason
+        : `Требуется ${plan.required_gib} ГиБ. ${plan.fits ? "По текущей оценке памяти хватает." : "По текущей оценке памяти не хватает."} Память проверяется ещё раз при запуске.`;
+    box.textContent = `${mode} локального саммари: ${plan.label}. ${memory}. Контекст ${plan.context}. ${status}`;
 }
 
 async function refreshLocalModel() {
+    const context = getValue("llm_context");
     try {
-        const response = await fetch("/api/local-model");
-        if (response.ok) renderLocalModel(await response.json());
-    } catch (_) { /* Keep the initial server-rendered plan during a disconnect. */ }
+        const response = await fetch(
+            `/api/local-model?llm_context=${encodeURIComponent(context)}`,
+            {cache: "no-store"}
+        );
+        if (!response.ok) throw new Error("Local model status unavailable");
+        const plan = await response.json();
+        if (context === getValue("llm_context")) renderLocalModel(plan);
+    } catch (_) {
+        if (context === getValue("llm_context")) {
+            setAlert($("localModelPlan"), "Не удалось обновить оценку памяти.", "error");
+        }
+    }
 }
 
 renderLocalModel(window.INITIAL_LOCAL_MODEL);
@@ -242,8 +255,9 @@ async function refreshLLMModels() {
     sel.disabled = true;
 
     try {
+        const context = getValue("llm_context");
         const response = await fetch(
-            `/api/llm/models?base_url=${encodeURIComponent(endpoint)}`
+            `/api/llm/models?base_url=${encodeURIComponent(endpoint)}&llm_context=${encodeURIComponent(context)}`
         );
         const data = await response.json();
         const models = data.models || [];
@@ -270,10 +284,7 @@ async function refreshLLMModels() {
         if (data.error) {
             setLLMModel(current);
             if (data.fallback_model) {
-                setAlert(alertEl, data.fallback_ready === false
-                    ? `Сервер недоступен. Локальный запуск приостановлен: ${data.fallback_reason}`
-                    : `Сервер недоступен. При обработке автоматически запустится ${data.fallback_model}.`,
-                    data.fallback_ready === false ? "error" : "info");
+                setAlert(alertEl, "LLM endpoint недоступен. Для суммаризации приложение попробует запустить локальную модель.", "info");
             } else {
                 setAlert(alertEl, `Модели недоступны (${data.error}). Можно ввести ID вручную.`, "error");
             }
@@ -331,7 +342,7 @@ function updateModelHint() {
         small: "244M · ~2-3 ГБ RAM · сервер 4 ГБ",
         medium: "769M · ~4-6 ГБ RAM · нужно 8+ ГБ",
         "large-v3": "1550M · ~10-16 ГБ RAM · макс. точность",
-        "large-v3-turbo": "809M · ~5-8 ГБ RAM · дефолт, в 8× быстрее large-v3",
+        "large-v3-turbo": "809M · ~5-8 ГБ RAM · в 8× быстрее large-v3",
     };
     hint.textContent = texts[model.value] || "";
 }
@@ -386,6 +397,7 @@ function updateDependencies() {
     setDisabled("summary_prompt_type", !summary);
     setDisabled("custom_prompt", !summary || $("summary_prompt_type").value !== "custom");
     setDisabled("llm_endpoint", !summary);
+    setDisabled("llm_context", !summary);
     setDisabled("llm_model", !summary);
     setDisabled("llm_model_custom", !summary || $("llm_model").value !== LLM_CUSTOM);
     setDisabled("llm_refresh", !summary);
@@ -430,6 +442,11 @@ for (const id of ["transcribe", "summary", "send", "diarization", "normalize"]) 
 }
 
 $("summary").addEventListener("change", refreshLLMModels);
+$("llm_context").addEventListener("change", () => {
+    setAlert($("localModelPlan"), "Обновляю оценку памяти…", "info");
+    void saveConfig();
+    void refreshLLMModels();
+});
 
 let llmModelsTimer = null;
 $("llm_endpoint").addEventListener("input", () => {

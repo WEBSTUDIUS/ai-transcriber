@@ -71,7 +71,7 @@ Existing `.txt` transcripts skip transcription and go straight to summary/send.
 | **Hugging Face token** | only for the WhisperX backend / diarization (optional) |
 | **LM Studio** | only for summaries (optional, any OpenAI-compatible server works) |
 
-> Hardware is auto-detected at startup: NVIDIA **CUDA** > Apple Silicon **MPS** > **CPU**. You can pin a device explicitly (see [Device & compute type](#device--compute-type)).
+> Hardware is auto-detected at startup. Macs with up to 16 GiB of unified memory use CPU by default. You can pin a device explicitly (see [Device & compute type](#device--compute-type)).
 
 ---
 
@@ -104,7 +104,7 @@ python -m pip install --upgrade pip
 python -m pip install -e .
 ```
 
-Windows scripts are also provided in [`scripts/`](scripts): `setup_cpu.ps1` and `setup_gpu.ps1`.
+Windows scripts are also provided in [`scripts/`](scripts): `setup_cpu.ps1` and `setup_gpu.ps1`. The CPU script installs CPU torch wheels after syncing; a subsequent plain `uv sync` restores the configured Windows CUDA source, so rerun the CPU script when updating that environment.
 
 ### 3. Install FFmpeg
 
@@ -191,7 +191,7 @@ The CLI writes `transcript.json` and `transcript.txt` next to the source file, a
 
 | Option | Short | Default | Description |
 |---|---|---|---|
-| `--model` | `-m` | `large-v3-turbo` | Whisper model (see [Models](#models)). |
+| `--model` | `-m` | `small` on Apple Silicon with up to 16 GiB, otherwise `large-v3-turbo` | Whisper model (see [Models](#models)). |
 | `--prompt` | `-p` | `meeting` | Summary prompt type: `meeting` or `call`. |
 | `--language` | `-l` | auto | Language code, e.g. `ru`, `en`. Omit for auto-detect. |
 | `--output` | `-o` | next to source | Base path for the `.txt` and `.json` outputs. |
@@ -264,7 +264,7 @@ data/
 
 ## Models
 
-The default model is `large-v3-turbo` — the recommended choice: near-`large-v3` accuracy at roughly 8× lower compute.
+Apple Silicon Macs with up to 16 GiB default to `small`. Other machines default to `large-v3-turbo`. You can select a different model.
 
 | Model | Params | When to use |
 |---|---|---|
@@ -273,13 +273,12 @@ The default model is `large-v3-turbo` — the recommended choice: near-`large-v3
 | `small` | 244M | Good accuracy / speed trade-off. |
 | `medium` | 769M | Better accuracy, more RAM needed. |
 | `large-v3` | 1550M | Best accuracy; heavy (needs a strong machine). |
-| `large-v3-turbo` | ~809M | **Default.** Best accuracy-per-cost, recommended. |
+| `large-v3-turbo` | ~809M | Near-`large-v3` accuracy at lower compute cost. |
 
 Notes:
 
 - Models are downloaded **once** on first use into the Hugging Face cache (`~/.cache/huggingface`) and then reused.
 - Transcribing in a specific language (`--language ru`) is faster and more accurate than auto-detect.
-- On a 16 GB machine, stick to `large-v3-turbo` with `int8`; reserve `large-v3` for CPU/CUDA machines with plenty of memory.
 
 ---
 
@@ -298,12 +297,12 @@ The **Web UI** exposes a `Device` dropdown; values shown depend on your hardware
 
 ### Apple Silicon (MPS) memory management
 
-MPS uses the Mac's **unified memory**, which is shared with the OS — long files easily exhaust it. To keep things stable:
+MPS uses the Mac's unified memory. The `int8` option applies to speech recognition. WhisperX uses separate models for alignment and diarization.
 
-- Models are loaded **one at a time** and released (with `gc.collect()` + `torch.mps.empty_cache()`) between stages: ASR → alignment → diarization.
-- Tasks are serialized so two pipelines never run at once.
-- In `auto` mode, files longer than `MPS_LONG_FILE_THRESHOLD_SECONDS` (default **600 s = 10 min**) automatically run on CPU instead of MPS to avoid OOM. Set the variable to `0` to disable the fallback, or pick **CPU + MPS explicitly** in the UI if you want MPS regardless of file length.
-- Diarization is off by default in the Web UI; enable it only for short files on MPS.
+- On Apple Silicon with up to 16 GiB, `auto` runs all stages on CPU. The app releases each WhisperX model before loading the next one.
+- On Apple Silicon with more memory, `auto` uses CPU for files longer than `MPS_LONG_FILE_THRESHOLD_SECONDS` (default 600 seconds). A value of `0` disables this duration check.
+- If MPS runs out of memory, WhisperX retries the failed stage on CPU and runs subsequent stages on CPU. This also applies when you select **CPU + MPS** in the UI.
+- The web server processes one job at a time. Diarization is off by default in the Web UI.
 
 ---
 
@@ -321,7 +320,7 @@ MPS uses the Mac's **unified memory**, which is shared with the OS — long file
 ### Getting the Hugging Face token
 
 1. Create an account at <https://huggingface.co>.
-2. Accept the terms for the gated diarization model: <https://huggingface.co/pyannote/speaker-diarization-3.1>.
+2. Accept the terms for the gated diarization model: <https://huggingface.co/pyannote/speaker-diarization-community-1>.
 3. Create a read token at <https://huggingface.co/settings/tokens> and set it as `HF_TOKEN` in `.env`.
 
 ---
@@ -354,11 +353,16 @@ ai-transcriber summarize meeting.txt --llm qwen/qwen3.5-9b
 
 ### Bundled fallback (no LM Studio)
 
-If LM Studio is not running (or the endpoint is unreachable), the CLI **and the Web UI** **automatically**:
+If the LLM endpoint cannot be reached, times out, or returns HTTP 502/503/504, the CLI **and the Web UI** **automatically**:
 
 1. Download the llama.cpp prebuilt binary for your platform (GitHub releases).
 2. Download **Qwen3-4B-Instruct-2507** GGUF (`Qwen3-4B-Instruct-2507-Q4_K_M.gguf`, ~2.5 GB) from Hugging Face.
 3. Start `llama-server` locally with a **context window selected by the RAM policy** and use it as the endpoint.
+
+Authentication failures (401/403), rate limits (429), invalid requests/model IDs,
+empty model lists and empty/truncated completions are reported directly. They
+do not trigger local downloads. A pinned `--llm` skips the interactive model
+picker, but still checks endpoint availability before selecting a fallback.
 
 Both downloads happen once and are cached in `LLAMA_CACHE_DIR` (`~/.cache/ai-transcriber`). Downloads can be overridden with `LLAMA_MODEL_REPO`, `LLAMA_MODEL_FILE`, `LLAMA_PORT`, `LLAMA_CTX`, `LLAMA_NGPU` (see the [Configuration table](#configuration)).
 
@@ -417,7 +421,7 @@ Replace `0` with your portal's entity/category IDs. Map custom fields to
 
 | File | Content |
 |---|---|
-| `<name>.txt` | Plain text, one segment per line with timestamps: `[00:01.00 - 00:05.00] Speaker1: text`. |
+| `<name>.txt` | Plain text, one segment per line with timestamps: `[00:00:01.000 - 00:00:05.000] Speaker1: text`. |
 | `<name>.json` | Structured transcript (language, duration, segments with words). |
 | `SUMMARY_OF_<name>.md` | LLM summary with a source header. |
 
@@ -447,8 +451,8 @@ data/                        # runtime data (uploads, outputs, config) — git-i
 
 | Symptom | Fix |
 |---|---|
-| `MPS backend out of memory` | Use `auto`/`cpu` for long files, keep diarization off, set `MPS_LONG_FILE_THRESHOLD_SECONDS`, or pick **CPU + MPS** only for short files. |
-| WhisperX backend error / diarization skips silently | `HF_TOKEN` missing or terms not accepted for `pyannote/speaker-diarization-3.1`. |
+| `MPS backend out of memory` | WhisperX retries the failed stage on CPU. Choose **CPU** to start there directly. |
+| WhisperX backend error / diarization skips silently | `HF_TOKEN` missing or terms not accepted for `pyannote/speaker-diarization-community-1`. |
 | `ffmpeg` / `ffprobe` not found | Install FFmpeg or set `FFMPEG_DLL_PATH` (Windows). |
 | Summary step fails | Start LM Studio (or point `LLM endpoint` at your own OpenAI-compatible server). |
 | `torchcodec is not installed correctly` warning | Harmless; audio is decoded by FFmpeg instead. |
@@ -466,7 +470,7 @@ data/                        # runtime data (uploads, outputs, config) — git-i
 - Rotate HF/webhook/API credentials if they have been published or shared.
 - Activate the local secret check after cloning: `git config core.hooksPath .githooks`.
 - Run `python3 scripts/check_secrets.py` to scan staged files, or add `--history HEAD` to scan reachable history. The check rejects environment/private-key files and common token formats without printing their values. GitHub Actions also runs it; it is a heuristic, so review diffs before publishing.
-- Preset webhook secrets stay server-side. Custom webhook URLs are saved in ignored `data/web_config.json`, created with owner-only permissions on POSIX.
+- Preset webhook secrets stay server-side. `data/web_config.json` never contains webhook URLs. Manual URLs are used for the current job only; put reusable URLs in `.env` (`WEBHOOK_CUSTOM` or the other presets). Preferences are created with owner-only permissions on POSIX.
 - Browser requests from foreign origins are rejected. The Web UI still has no user authentication; keep it on a trusted network.
 
 ---
@@ -481,3 +485,9 @@ python -m pytest             # unit tests (install with: uv sync --extra test)
 ---
 
 <p align="center">Built with faster-whisper, WhisperX, FastAPI, Typer and LM Studio.</p>
+
+## Additional validation
+
+Manual examples accepting your own file are in [`examples/`](examples/README.md).
+See [`docs/VALIDATION.md`](docs/VALIDATION.md) for offline ASR checks, package
+installation coverage and the limits of the long-file fixture.

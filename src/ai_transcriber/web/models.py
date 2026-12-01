@@ -4,6 +4,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from ai_transcriber.config import DEFAULT_MODEL
+from ai_transcriber.utils.redaction import redact_diagnostic
+
 
 @dataclass
 class JobOptions:
@@ -13,7 +16,7 @@ class JobOptions:
     send: bool = False
     normalize: bool = False
 
-    model: str = "large-v3-turbo"
+    model: str = DEFAULT_MODEL
     backend: str = "auto"
     device: str = "auto"
     language: str | None = None
@@ -23,6 +26,7 @@ class JobOptions:
     custom_prompt: str | None = None
     llm_endpoint: str = "http://127.0.0.1:1234/v1"
     llm_model: str | None = None
+    llm_context: int | None = None
 
     unload_model: bool = True
 
@@ -48,7 +52,7 @@ class Job:
     send_result: Any = None
 
     def log(self, message: str) -> None:
-        self.logs.append(message)
+        self.logs.append(redact_diagnostic(message))
         # Не даём логам раздувать RAM: держим хвост.
         if len(self.logs) > 500:
             del self.logs[: len(self.logs) - 500]
