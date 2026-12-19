@@ -25,4 +25,5 @@ def web(tmp_path, monkeypatch):
                      "ai_transcriber.web.processor", "ai_transcriber.web.app"):
             sys.modules.pop(name, None)
         module = importlib.import_module("ai_transcriber.web.app")
-        yield module, TestClient(module.app)
+        with TestClient(module.app) as client:
+            yield module, client

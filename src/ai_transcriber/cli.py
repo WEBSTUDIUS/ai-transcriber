@@ -482,12 +482,46 @@ def web(
     """Start the local AI Transcriber Web UI."""
     import uvicorn
 
+    os.environ["AI_TRANSCRIBER_WEB_LOOPBACK"] = str(int(host in ("127.0.0.1", "localhost", "::1")))
     uvicorn.run(
         "ai_transcriber.web.app:app",
         host=host,
         port=port,
         reload=False,
+        workers=1,
     )
+
+
+@app.command()
+def launch(
+    data_dir: Path | None = typer.Option(None, "--data-dir"),
+    port: int = typer.Option(8000, "--port", min=1, max=65535),
+) -> None:
+    """Open the local Web UI, starting its server if necessary."""
+    from ai_transcriber.web.launcher import default_data_directory, open_web
+
+    try:
+        console.print(open_web(data_dir or default_data_directory(), port), markup=False)
+    except (OSError, RuntimeError) as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from None
+
+
+@app.command()
+def shortcut(
+    directory: Path = typer.Option(Path.home() / "Desktop", "--directory"),
+    data_dir: Path | None = typer.Option(None, "--data-dir"),
+    port: int = typer.Option(8000, "--port", min=1, max=65535),
+) -> None:
+    """Create a launcher shortcut in the selected directory."""
+    from ai_transcriber.web.launcher import default_data_directory, install_shortcut
+
+    try:
+        path = install_shortcut(directory, data_dir or default_data_directory(), port)
+    except OSError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from None
+    console.print(str(path), markup=False)
 
 
 @app.command()

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from ai_transcriber.config import DEFAULT_MODEL
 from ai_transcriber.utils.redaction import redact_diagnostic
@@ -50,6 +50,14 @@ class Job:
     transcript_text: str | None = None
     summary_text: str | None = None
     send_result: Any = None
+    finished_at: float | None = None
+    stage: str | None = None
+    bitrix_state: str | None = None
+    bitrix_item_id: int | None = None
+    bitrix_destination: str | None = None
+    manual_webhook: bool = False
+
+    checkpoint: Callable[[], None] | None = field(default=None, repr=False)
 
     def log(self, message: str) -> None:
         self.logs.append(redact_diagnostic(message))

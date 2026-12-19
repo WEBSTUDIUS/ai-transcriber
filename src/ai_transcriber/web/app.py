@@ -2,16 +2,22 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
+import sqlite3
 import tempfile
 import threading
+import time
+from contextlib import asynccontextmanager
+from dataclasses import asdict, replace
 from hashlib import sha256
 from pathlib import Path
 
+import anyio
 import httpx
 import torch
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -26,24 +32,70 @@ from ai_transcriber.transcriber.models import AVAILABLE_MODELS, AVAILABLE_PROMPT
 from ai_transcriber.llm.local_server import local_model_status
 
 from .jobs import JobManager
-from .models import JobOptions
+from .launcher import default_data_directory
+from .models import Job, JobOptions
 from .processor import process_job
 
 
 BASE_DIR = Path(__file__).resolve().parent
 APP_JS_VERSION = sha256((BASE_DIR / "static" / "app.js").read_bytes()).hexdigest()[:12]
-DATA_DIR = Path(os.getenv("AI_TRANSCRIBER_DATA_DIR", str(BASE_DIR.parent.parent.parent / "data"))).expanduser()
+DATA_DIR = default_data_directory()
 UPLOAD_DIR = DATA_DIR / "web_uploads"
 OUTPUT_DIR = DATA_DIR / "web_outputs"
 CONFIG_FILE = DATA_DIR / "web_config.json"
 
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+DATA_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+UPLOAD_DIR.mkdir(exist_ok=True)
+OUTPUT_DIR.mkdir(exist_ok=True)
 
-app = FastAPI(title="AI Transcriber Web")
+jobs = JobManager(DATA_DIR / "web_jobs.sqlite3")
+logger = logging.getLogger(__name__)
+RETENTION_DAYS = int(os.getenv("AI_TRANSCRIBER_RETENTION_DAYS", "30"))
+PREVIEW_BYTES = 256 * 1024
+MAX_TEXT_BYTES = 16 * 1024 ** 2
+
+
+def _remove_job_files(job: Job) -> None:
+    for source in UPLOAD_DIR.glob(f"{job.id}.*"):
+        source.unlink(missing_ok=True)
+    directory = OUTPUT_DIR / job.id
+    if directory.exists():
+        shutil.rmtree(directory)
+
+
+def _expire_jobs() -> None:
+    if RETENTION_DAYS > 0:
+        jobs.expire(time.time() - RETENTION_DAYS * 86400, _remove_job_files)
+
+
+async def _maintain_history() -> None:
+    while True:
+        try:
+            await anyio.to_thread.run_sync(_expire_jobs)
+        except sqlite3.Error:
+            logger.warning("Could not expire old web jobs")
+        await anyio.sleep(3600)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    jobs.start(_restore_job)
+    try:
+        for upload in UPLOAD_DIR.glob("*.part"):
+            upload.unlink(missing_ok=True)
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(_maintain_history)
+            try:
+                yield
+            finally:
+                tasks.cancel_scope.cancel()
+    finally:
+        await anyio.to_thread.run_sync(jobs.stop)
+
+
+app = FastAPI(title="AI Transcriber Web", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 templates = Jinja2Templates(directory=BASE_DIR / "templates")
-jobs = JobManager()
 _config_lock = threading.RLock()
 
 
@@ -51,6 +103,16 @@ _config_lock = threading.RLock()
 async def protect_browser_requests(request: Request, call_next):
     # Local APIs can start downloads and send transcripts: reject foreign pages.
     from urllib.parse import urlsplit
+
+    if os.getenv("AI_TRANSCRIBER_WEB_LOOPBACK") == "1" and request.url.hostname not in (
+        "127.0.0.1", "localhost", "::1",
+    ):
+        return JSONResponse({"detail": "Use the loopback address"}, status_code=400)
+
+    if request.method == "POST" and request.url.path == "/api/jobs":
+        length = request.headers.get("content-length", "")
+        if length.isdecimal() and len(length) <= 20 and int(length) > MAX_UPLOAD_BYTES + 1024 ** 2:
+            return JSONResponse({"detail": "File exceeds the upload limit"}, status_code=413)
 
     origin = request.headers.get("origin")
     if request.headers.get("sec-fetch-site") == "cross-site":
@@ -227,42 +289,6 @@ def save_config(data: dict) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def _cleanup_old_outputs(keep_id: str, keep_last: int = 5) -> None:
-    """
-    Удаляет старые загрузки/результаты, оставляя текущий job
-    и последние N завершённых. Не трогает in-flight файлы:
-    имена в UPLOAD_DIR уникальны по job.id.
-    """
-    if UPLOAD_DIR.exists():
-        uploads = sorted(
-            (p for p in UPLOAD_DIR.iterdir() if p.is_file()),
-            key=lambda p: p.stat().st_mtime if p.exists() else 0,
-        )
-        # Держим файлы текущего job + последние несколько.
-        keep_names = {keep_id} | jobs.active_ids()
-        for p in uploads[-keep_last:]:
-            # job.id — префикс имени файла "<jobid><suffix>"
-            keep_names.add(p.name[:32])
-        for path in uploads:
-            if not any(path.name.startswith(k) for k in keep_names):
-                path.unlink(missing_ok=True)
-
-    if OUTPUT_DIR.exists():
-        dirs = sorted(
-            (p for p in OUTPUT_DIR.iterdir() if p.is_dir()),
-            key=lambda p: p.stat().st_mtime if p.exists() else 0,
-        )
-        keep_dirs = {keep_id} | jobs.active_ids() | {p.name for p in dirs[-keep_last:]}
-        for path in dirs:
-            if path.name not in keep_dirs:
-                shutil.rmtree(path, ignore_errors=True)
-
-
-def cleanup_previous_data(current_job_id: str) -> None:
-    """Backward-compat: делегирует безопасной очистке."""
-    _cleanup_old_outputs(keep_id=current_job_id)
-
-
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
     from ai_transcriber.transcriber.models import MODEL_INFO
@@ -339,6 +365,75 @@ async def set_config(payload: dict):
     return current
 
 
+def _restore_job(job: Job, payload: dict, manual_endpoint: str = "") -> None:
+    options = JobOptions(**payload["options"])
+    if options.send:
+        from ai_transcriber.exporters.webhook_exporter import validate_webhook_url
+        env_var = WEBHOOK_ENV_VARS.get(payload["webhook_preset"])
+        endpoint = os.getenv(env_var, "").strip() if env_var else manual_endpoint
+        if endpoint:
+            options.send_endpoint = validate_webhook_url(endpoint)
+    _process_queued_job(job, UPLOAD_DIR / payload["upload"], options)
+
+
+@app.get("/api/health")
+def health():
+    return {"service": "ai-transcriber", "ready": True,
+            "instance": sha256(os.fsencode(DATA_DIR.resolve())).hexdigest()}
+
+
+def _process_queued_job(job: Job, input_path: Path, options: JobOptions) -> None:
+    job.checkpoint = lambda: jobs.checkpoint(job)
+    try:
+        process_job(job, input_path, OUTPUT_DIR / job.id, options)
+    finally:
+        job.checkpoint = None
+
+
+@app.get("/api/jobs")
+async def list_jobs(
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+):
+    return {"jobs": jobs.list_jobs(limit, offset)}
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+async def cancel_job(job_id: str):
+    if jobs.snapshot(job_id) is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if not jobs.cancel(job_id):
+        raise HTTPException(status_code=409, detail="Only queued jobs can be cancelled")
+    return jobs.snapshot(job_id)
+
+
+@app.post("/api/jobs/{job_id}/retry")
+def retry_job(job_id: str, send_endpoint: str = Form("")):
+    def prepare(job: Job, payload: dict):
+        if job.bitrix_state in ("creating", "attaching"):
+            raise ValueError("Check Bitrix before retrying: the previous request may have succeeded")
+        endpoint = ""
+        if job.manual_webhook and job.bitrix_state != "sent":
+            from ai_transcriber.exporters.webhook_exporter import validate_webhook_url
+            endpoint = validate_webhook_url(send_endpoint.strip())
+        transcript_exists = job.transcript_file and Path(job.transcript_file).is_file()
+        if not transcript_exists and not (UPLOAD_DIR / payload["upload"]).is_file():
+            raise ValueError("The original upload is unavailable")
+        return lambda: _restore_job(job, payload, endpoint)
+
+    try:
+        jobs.retry(job_id, prepare)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Job not found") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except RuntimeError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from None
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="Could not save job to the queue") from None
+    return jobs.snapshot(job_id)
+
+
 @app.get("/api/jobs/{job_id}")
 async def get_job(job_id: str):
     snapshot = jobs.snapshot(job_id)
@@ -347,8 +442,7 @@ async def get_job(job_id: str):
     return snapshot
 
 
-@app.get("/api/jobs/{job_id}/file")
-async def get_job_file(job_id: str, kind: str = "transcript"):
+def _job_file(job_id: str, kind: str) -> Path:
     job = jobs.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
@@ -356,9 +450,29 @@ async def get_job_file(job_id: str, kind: str = "transcript"):
     if kind not in ("transcript", "summary"):
         raise HTTPException(status_code=400, detail="Unknown file kind")
     path = job.transcript_file if kind == "transcript" else job.summary_file
-    if not path or not Path(path).exists():
+    if not path or not Path(path).is_file():
         raise HTTPException(status_code=404, detail="File not found")
 
+    return Path(path)
+
+
+@app.get("/api/jobs/{job_id}/preview")
+def preview_job_file(job_id: str, kind: str = "transcript"):
+    path = _job_file(job_id, kind)
+    try:
+        with path.open("rb") as stream:
+            content = stream.read(PREVIEW_BYTES + 1)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="File not found") from None
+    truncated = len(content) > PREVIEW_BYTES
+    if truncated:
+        content = content[:PREVIEW_BYTES]
+    return {"text": content.decode("utf-8", errors="replace"), "truncated": truncated}
+
+
+@app.get("/api/jobs/{job_id}/file")
+def get_job_file(job_id: str, kind: str = "transcript"):
+    path = _job_file(job_id, kind)
     return FileResponse(
         path,
         filename=Path(path).name,
@@ -368,7 +482,6 @@ async def get_job_file(job_id: str, kind: str = "transcript"):
 
 @app.post("/api/jobs")
 async def create_job(
-    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     transcribe: bool = Form(True),
     diarization: bool = Form(False),
@@ -463,53 +576,30 @@ async def create_job(
     safe_name = f"{job.id}{suffix}"
     input_path = UPLOAD_DIR / safe_name
 
-    # Не блокируем event loop: читаем upload чанками в треде.
-    # Лимит размера — ранний выход до записи на диск.
-    import anyio as _anyio
+    temporary_path = input_path.with_name(input_path.name + ".part")
+    size_limit = MAX_TEXT_BYTES if suffix in text_extensions else MAX_UPLOAD_BYTES
 
     def _save_upload() -> None:
         size = 0
-        with input_path.open("wb") as output:
-            while True:
-                chunk = file.file.read(1 << 20)
-                if not chunk:
-                    break
+        with temporary_path.open("wb") as output:
+            while chunk := file.file.read(1 << 20):
                 size += len(chunk)
-                if size > MAX_UPLOAD_BYTES:
-                    try:
-                        output.close()
-                        input_path.unlink(missing_ok=True)
-                    finally:
-                        raise HTTPException(
-                            status_code=413,
-                            detail="File too large (max 2 GB)",
-                        )
+                if size > size_limit:
+                    raise HTTPException(status_code=413, detail="File exceeds the upload limit")
                 output.write(chunk)
             if size == 0:
-                input_path.unlink(missing_ok=True)
                 raise HTTPException(status_code=400, detail="File is empty")
+        temporary_path.replace(input_path)
 
     try:
-        await _anyio.to_thread.run_sync(_save_upload)
-    except HTTPException:
+        await anyio.to_thread.run_sync(_save_upload)
+    except BaseException as exc:
         jobs.discard(job.id)
+        temporary_path.unlink(missing_ok=True)
+        input_path.unlink(missing_ok=True)
+        if isinstance(exc, OSError):
+            raise HTTPException(status_code=503, detail="Failed to save upload") from None
         raise
-    except Exception as exc:
-        jobs.discard(job.id)
-        try:
-            input_path.unlink(missing_ok=True)
-        except Exception:
-            pass
-        raise HTTPException(status_code=400, detail="Failed to save upload")
-
-    # cleanup_previous_data больше не трогает in-flight задачи:
-    # чистим только старые job-директории, текущий job не удаляем.
-    # (Раньше удаление было здесь и гонялось с параллельным аплоадом.)
-    try:
-        _cleanup_old_outputs(keep_id=job.id)
-    except Exception:
-        pass
-    job.log("Cleaned up old job data.")
 
     options = JobOptions(
         transcribe=transcribe,
@@ -524,7 +614,7 @@ async def create_job(
         compute_type=compute_type,
         summary_prompt_type=summary_prompt_type,
         custom_prompt=(custom_prompt or "").strip() or None,
-        llm_endpoint=(llm_endpoint or "").strip() or DEFAULT_LMSTUDIO_BASE_URL,
+        llm_endpoint=llm_endpoint if summary else DEFAULT_LMSTUDIO_BASE_URL,
         llm_model=resolved_llm_model,
         llm_context=context_tokens,
         unload_model=unload_model,
@@ -557,19 +647,19 @@ async def create_job(
         # Preferences are optional; an accepted upload must still be processed.
         job.log("Could not save UI preferences; continuing with this job.")
 
-    output_dir = OUTPUT_DIR / job.id
+    job.manual_webhook = send and send_endpoint.strip() not in WEBHOOK_ENV_VARS
     job.source_file = safe_filename
-    job.output_dir = str(output_dir)
-
-    background_tasks.add_task(
-        jobs.run,
-        job.id,
-        lambda: process_job(
-            job,
-            input_path,
-            output_dir,
-            options,
-        ),
-    )
+    job.output_dir = str(OUTPUT_DIR / job.id)
+    payload = {
+        "upload": safe_name,
+        "options": asdict(replace(options, send_endpoint=None)),
+        "webhook_preset": send_endpoint.strip() if send_endpoint.strip() in WEBHOOK_ENV_VARS else None,
+    }
+    try:
+        jobs.run(job.id, lambda: _process_queued_job(job, input_path, options), payload)
+    except sqlite3.Error:
+        jobs.discard(job.id)
+        input_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=503, detail="Could not save job to the queue")
 
     return {"job_id": job.id}
