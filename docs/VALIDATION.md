@@ -71,3 +71,25 @@ Transformers' optional remote safetensors conversion is disabled by default
 (`DISABLE_SAFETENSORS_CONVERSION=true`): its background thread held the first
 full smoke process open after inference had completed. Loading existing
 safetensors files and downloading model weights remain supported.
+
+## Release 0.2.0 (2026-12-02)
+
+- 81 tests passed on macOS ARM with Python 3.13. Coverage includes FIFO,
+  saturation and size boundaries, restart recovery, partial results, retention,
+  summary retry, and Bitrix24 request recovery with simulated responses.
+- Built the wheel and source archive offline. Verified that the archives include
+  web assets and exclude runtime data and secrets. Installed the wheel into a
+  fresh locked environment and ran it outside the checkout.
+- Ran the generated macOS shortcut twice. The first run brought up the server,
+  and the second reused it. Both requested the same local URL from the browser
+  launcher.
+- Chrome checks at 390 px and 1440 px covered file validation, TXT upload,
+  queue history after reload, summary preview and clipboard copy. The summary
+  used a local OpenAI-compatible test endpoint.
+- Real faster-whisper `small` on CPU/int8 recognized 12 segments in 30 seconds
+  of source audio and 16 in the 3690-second fixture. The second fixture
+  preserved timestamps past one hour. The inference runs took 7.31 s and
+  14.36 s respectively.
+
+This release run used simulated Bitrix24 responses and did not verify a live
+portal or the generated shortcuts on Windows and Linux.

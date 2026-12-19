@@ -1,6 +1,7 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 from pathlib import Path
 from typing import Callable
 
@@ -34,6 +35,8 @@ def _emit(job: Job, message: str) -> None:
 def _set(job: Job, step: str, progress: int) -> None:
     job.current_step = step
     job.progress = progress
+    if job.checkpoint:
+        job.checkpoint()
 
 
 def _transcript_to_text(transcript: Transcript) -> str:
@@ -296,7 +299,11 @@ def _process_job_inner(
     source_name = Path(job.filename or input_file.name).name
     source_stem = _safe_stem(source_name)
 
-    if options.transcribe:
+    if job.transcript_file and Path(job.transcript_file).is_file():
+        transcript_path = Path(job.transcript_file)
+        _emit(job, "Reusing saved transcript.")
+    elif options.transcribe:
+        job.stage = "transcript"
         _set(job, "Loading transcription model", 5)
         _emit(job, f"Input: {input_file.name}")
 
@@ -339,6 +346,7 @@ def _process_job_inner(
         job.transcript_text = transcript_text
 
     else:
+        job.stage = "transcript"
         if input_file.suffix.lower() not in {".txt", ".md", ".log", ".text"}:
             raise ValueError(
                 "Transcription is disabled, so the input file must be a text transcript (.txt, .md, .log)."
@@ -353,11 +361,15 @@ def _process_job_inner(
         job.transcript_text = transcript_text
         _emit(job, f"Transcript copied: {transcript_path.name}")
 
-    if options.summary:
+    if job.checkpoint:
+        job.checkpoint()
+
+    if options.summary and not (job.summary_file and Path(job.summary_file).is_file()):
+        job.stage = "summary"
         _set(job, "Generating summary", 85)
         _emit(job, "Generating summary with LLM...")
 
-        summary = _summarize_with_llm(job, options, transcript_text)
+        summary = _summarize_with_llm(job, options, transcript_text or transcript_path.read_text(encoding="utf-8"))
 
         summary_path = output_dir / f"SUMMARY_OF_{source_stem}.md"
         summary_header = (
@@ -375,7 +387,11 @@ def _process_job_inner(
 
         _emit(job, f"Summary created: {summary_path.name}")
 
-    if options.send:
+    if options.send and job.bitrix_state != "sent":
+        job.stage = "send"
+        _set(job, "Sending result", 97)
+        if job.bitrix_state in ("creating", "attaching"):
+            raise ValueError("Check Bitrix: the previous request may have succeeded")
         if not options.send_endpoint:
             raise ValueError("Send is enabled but send endpoint is empty")
 
@@ -385,18 +401,36 @@ def _process_job_inner(
                 "(enable 'Generate summary')."
             )
 
-        _set(job, "Sending result", 97)
         _emit(job, f"Sending result to {_redact_url(options.send_endpoint)}")
+
+        def before_request(operation: str, entity_type_id: int) -> None:
+            destination = sha256(f"{entity_type_id}:{options.send_endpoint}".encode()).hexdigest()
+            if job.bitrix_item_id and job.bitrix_destination != destination:
+                raise ValueError("Use the original Bitrix webhook and entity type to attach the transcript")
+            job.bitrix_destination = destination
+            job.bitrix_state = {"create": "creating", "attach": "attaching"}[operation]
+            if job.checkpoint:
+                job.checkpoint()
+
+        def after_request(state: str, item_id: int | None) -> None:
+            job.bitrix_state = state
+            job.bitrix_item_id = item_id
+            if job.checkpoint:
+                job.checkpoint()
 
         result = create_smart_process_item(
             webhook_url=options.send_endpoint,
             title=source_stem,
             summary_file=job.summary_file,
             file=str(transcript_path),
+            item_id=job.bitrix_item_id,
+            before_request=before_request,
+            after_request=after_request,
         )
 
-        job.send_result = result
+        job.send_result = {"item_id": result["item_id"]}
         _emit(job, "Send completed.")
 
+    job.stage = None
     _set(job, "Ready", 100)
     _emit(job, "Processing completed successfully.")

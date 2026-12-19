@@ -94,7 +94,7 @@ def test_memory_rechecked_before_download_and_process_start(web, monkeypatch, tm
 def test_local_model_api_exposes_live_budget(web, monkeypatch):
     module, client = web
     status = select_model(Memory(16 * GIB, 12 * GIB)).as_dict()
-    monkeypatch.setattr(module, 'local_model_status', lambda: status)
+    monkeypatch.setattr(module, 'local_model_status', lambda ctx_size=None: status)
     response = client.get('/api/local-model')
     assert response.status_code == 200
     assert response.json()['profile'] == '8b'
@@ -116,7 +116,7 @@ def test_loaded_model_status_does_not_suggest_a_different_model(web, monkeypatch
     from types import SimpleNamespace
     from ai_transcriber.llm import local_server
     selected = select_model(Memory(32 * GIB, 24 * GIB))
-    monkeypatch.setattr(local_server, '_shared_server', SimpleNamespace(selection=selected))
+    monkeypatch.setattr(local_server, '_shared_server', SimpleNamespace(selection=selected, ctx_size=local_server.LLAMA_CTX))
     monkeypatch.setattr(local_server, 'detect_memory', lambda: Memory(32 * GIB, 2 * GIB))
     result = local_server.local_model_status()
     assert result['profile'] == '14b'

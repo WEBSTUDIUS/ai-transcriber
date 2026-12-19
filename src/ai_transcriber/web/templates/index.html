@@ -12,23 +12,33 @@
     <header>
         <div>
             <h1>AI Transcriber</h1>
-            <p>Аудио в текст. Мысли — в порядок.</p>
         </div>
-        <div id="statusBadge" class="badge">ГОТОВ К РАБОТЕ</div>
     </header>
 
     <main>
         <section class="card">
-            <h2><em>01</em> Ваш исходный файл</h2>
+            <h2>Новая задача</h2>
             <label id="dropzone" class="dropzone">
                 <input id="file" type="file" accept="audio/*,video/*,.txt,.md,.log,.mp3,.wav,.m4a,.mp4,.mov,.avi,.mkv,.flac,.ogg,.opus,.aac,.webm,.wma,.text">
-                <span id="fileLabel">Перетащите файл сюда<br><small>Аудио, видео или текст · до 2 ГБ · нажмите для выбора</small></span>
+                <span id="fileLabel">Перетащите файл сюда<br><small>Аудио и видео до 2 ГБ · текст до 16 МБ</small></span>
             </label>
-        </section>
-
-        <section class="grid">
-            <div class="card">
-                <h2><em>02</em> Расшифровка</h2>
+            <p id="fileError" class="fieldError" role="status"></p>
+            <input id="transcribe" type="checkbox" hidden aria-label="Распознать речь">
+            <div class="taskOptions">
+                <label class="check">
+                    <input id="summary" type="checkbox">
+                    <span>Составить саммари</span>
+                </label>
+                <label class="check">
+                    <input id="send" type="checkbox">
+                    <span>Отправить в Bitrix24</span>
+                </label>
+            </div>
+            <details id="advancedSettings">
+                <summary>Настройки обработки</summary>
+                <div class="grid advancedGrid">
+            <div id="mediaSettings">
+                <h3>Распознавание речи</h3>
 
                 <label for="model">Модель распознавания</label>
                 <select id="model">
@@ -68,11 +78,6 @@
                 </select>
 
                 <div class="checks">
-                    <label class="check">
-                        <input id="transcribe" type="checkbox">
-                        <span>Распознать речь</span>
-                    </label>
-
                     <label class="check nested">
                         <input id="diarization" type="checkbox">
                         <span>Разделить по спикерам</span>
@@ -85,13 +90,8 @@
                 </div>
             </div>
 
-            <div class="card">
-                <h2><em>03</em> Главное из разговора</h2>
-
-                <label class="check">
-                    <input id="summary" type="checkbox">
-                    <span>Составить саммари</span>
-                </label>
+            <div id="summarySettings">
+                <h3>Саммари</h3>
 
                 <label for="summary_prompt_type">Сценарий саммари</label>
                 <select id="summary_prompt_type">
@@ -117,7 +117,7 @@
                 <label for="llm_endpoint">LLM endpoint</label>
                 <input id="llm_endpoint" placeholder="http://127.0.0.1:1234/v1">
 
-                <label>Языковая модель</label>
+                <label for="llm_model">Языковая модель</label>
                 <div class="llmRow">
                     <select id="llm_model"></select>
                     <button id="llm_refresh" type="button" title="Обновить список моделей">↻</button>
@@ -134,42 +134,68 @@
                     </label>
                 </div>
             </div>
-        </section>
+                </div>
+            </details>
 
-        <section class="card">
-            <h2><em>04</em> Интеграция с Bitrix24</h2>
-            <label class="check">
-                <input id="send" type="checkbox">
-                <span>Отправить результат в Bitrix24</span>
-            </label>
+            <div id="bitrixSettings" class="hidden">
 
-            <label for="send_endpoint_preset">Endpoint</label>
+            <label for="send_endpoint_preset">Вебхук Bitrix24</label>
                 <select id="send_endpoint_preset"></select>
             <div id="send_endpoint_wrap" class="hidden">
-                <input id="send_endpoint" placeholder="https://example.com/api/summary">
+                <input id="send_endpoint" type="password" autocomplete="off" aria-label="URL вебхука">
             </div>
             <div id="send_endpoint_alert" class="alert hidden"></div>
 
-            <p class="hint">
-                Bitrix webhook: создаёт элемент смарт-процесса и прикрепляет файл
-                транскрипции. Требуется включённый саммари.
-            </p>
-        </section>
-
-        <section class="actions">
-            <button id="start" class="primary">Начать обработку →</button>
-        </section>
-
-        <section aria-live="polite" id="progressCard" class="card hidden">
-            <div class="progressHeader">
-                <h2>Обработка</h2>
-                <span id="progressText">0%</span>
             </div>
-            <div class="bar"><div id="progressBar"></div></div>
-            <div id="currentStep" class="currentStep">В очереди</div>
-            <pre id="logs"></pre>
+            <div class="actions">
+                <button id="start" type="button" class="primary">Добавить в очередь</button>
+            </div>
+            <progress id="uploadProgress" class="hidden" aria-label="Загрузка файла"></progress>
+            <p id="uploadStatus" role="status"></p>
+        </section>
+
+        <section class="card" aria-labelledby="queueTitle">
+            <h2 id="queueTitle">Очередь и история</h2>
+            <label for="jobSelect">Задача</label>
+            <select id="jobSelect" disabled>
+                <option value="">Задач пока нет</option>
+            </select>
+            <div class="historyControls">
+                <button id="historyPrevious" type="button" class="hidden">Назад</button>
+                <button id="historyNext" type="button" class="hidden">Следующие задачи</button>
+            </div>
+            <p id="queueStatus" role="status"></p>
+
+        <div id="progressCard" class="hidden">
+            <div class="progressHeader">
+                <h3 id="jobTitle"></h3>
+            </div>
+            <div id="currentStep" class="currentStep" role="status"></div>
+            <progress id="jobActivity" class="hidden" aria-label="Идёт обработка"></progress>
+            <div class="jobActions">
+                <button type="button" id="cancelJob" class="hidden">Отменить задачу</button>
+                <label id="retryWebhookField" class="hidden">Вебхук для повтора
+                    <input id="retryWebhook" type="password" autocomplete="off">
+                </label>
+                <button type="button" id="retryJob" class="hidden">Повторить</button>
+            </div>
+            <p id="jobActionStatus" role="status"></p>
 
             <div id="resultLinks" class="resultLinks"></div>
+            <section id="resultPreview" class="hidden" aria-labelledby="previewTitle">
+                <div class="previewHeader">
+                    <h3 id="previewTitle"></h3>
+                    <button id="copyResult" type="button" disabled>Скопировать</button>
+                </div>
+                <p id="previewStatus" role="status"></p>
+                <pre id="previewText" tabindex="0"></pre>
+            </section>
+            <details>
+                <summary>Журнал обработки</summary>
+                <pre id="logs"></pre>
+            </details>
+
+        </div>
         </section>
     </main>
 </div>

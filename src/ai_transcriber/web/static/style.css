@@ -315,3 +315,36 @@ pre { line-height: 1.6; font-size: 12px; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 
 .llmRow select { min-width: 0; width: 0; }
+
+h3 { margin: 0 0 12px; font-size: 15px; overflow-wrap: anywhere; }
+summary { cursor: pointer; color: #b7d0c9; }
+summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+.taskOptions, .jobActions, .historyControls, .previewHeader {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+}
+.taskOptions { column-gap: 24px; }
+.advancedGrid { margin: 18px 0 8px; padding: 18px; border: 1px solid #33474a; border-radius: 12px; }
+.advancedGrid:has(> .hidden) { grid-template-columns: 1fr; }
+.dropzone { min-height: 150px; }
+.actions { margin-bottom: 12px; }
+.fieldError { color: #f0b9b9; }
+[role="status"]:empty { display: none; }
+progress { width: 100%; accent-color: var(--accent); }
+.historyControls { margin-top: 10px; }
+#progressCard { border-top: 1px solid #33474a; margin-top: 20px; padding-top: 18px; }
+.jobActions { margin: 14px 0; }
+.jobActions label { margin: 0 !important; }
+.resultLinks a, .resultLinks button { margin: 0; }
+.jobActions button, .historyControls button, .resultLinks button, .previewHeader button {
+    background: #193632;
+    color: #ecf8f2;
+    border: 1px solid #46665e;
+    padding: 10px 14px;
+}
+button:disabled { opacity: .5; cursor: default; }
+#resultPreview { margin: 18px 0; }
+#previewText { overflow-wrap: anywhere; }
+#progressCard details { margin-top: 16px; }

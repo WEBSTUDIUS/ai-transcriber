@@ -37,15 +37,97 @@ def test_invalid_uploads_create_no_jobs(web):
     assert not list(module.UPLOAD_DIR.iterdir())
 
 
-def test_cleanup_protects_all_active_jobs(web):
-    module, _ = web
-    active = [module.jobs.create(f"{i}.wav") for i in range(9)]
-    for job in active:
-        (module.UPLOAD_DIR / f"{job.id}.wav").write_bytes(b"audio")
-        (module.OUTPUT_DIR / job.id).mkdir()
-    module._cleanup_old_outputs(active[-1].id, keep_last=1)
-    assert len(list(module.UPLOAD_DIR.iterdir())) == 9
-    assert len(list(module.OUTPUT_DIR.iterdir())) == 9
+def test_persistent_fifo_cancel_and_restart(web, monkeypatch):
+    module, client = web
+    started, release = threading.Event(), threading.Event()
+    calls = []
+    real_process = module.process_job
+
+    def process(job, *args):
+        calls.append(job.filename)
+        if job.filename == "first.txt":
+            started.set()
+            assert release.wait(5)
+        real_process(job, *args)
+
+    monkeypatch.setattr(module, "process_job", process)
+
+    def upload(name):
+        response = client.post("/api/jobs", files={"file": (name, b"hello")},
+                               data={"summary": "true"})
+        assert response.status_code == 200
+        return response.json()["job_id"]
+
+    monkeypatch.setattr(importlib.import_module("ai_transcriber.web.processor"),
+                        "_summarize_with_llm", lambda *args: "Summary")
+    first = upload("first.txt")
+    try:
+        assert started.wait(3)
+        second = upload("second.txt")
+        middle = upload("middle.txt")
+        last = upload("last.txt")
+        queued = client.get("/api/jobs").json()["jobs"]
+        assert [(job["id"], job["queue_position"]) for job in queued] == [
+            (first, None), (second, 1), (middle, 2), (last, 3),
+        ]
+        assert client.post(f"/api/jobs/{first}/cancel").status_code == 409
+        assert client.post(f"/api/jobs/{middle}/cancel").json()["status"] == "cancelled"
+        assert client.get(f"/api/jobs/{last}").json()["queue_position"] == 2
+
+        stopped = threading.Thread(target=module.jobs.stop)
+        stopped.start()
+        deadline = time.monotonic() + 3
+        while module.jobs._worker is not None and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert module.jobs._worker is None
+    finally:
+        release.set()
+
+    stopped.join(3)
+    assert not stopped.is_alive()
+    assert calls == ["first.txt"]
+
+    module.jobs.start(module._restore_job)
+    deadline = time.monotonic() + 3
+    while client.get(f"/api/jobs/{last}").json()["status"] != "completed":
+        assert time.monotonic() < deadline
+        time.sleep(.01)
+    assert calls == ["first.txt", "second.txt", "last.txt"]
+    assert client.get(f"/api/jobs/{middle}").json()["status"] == "cancelled"
+    assert client.get(f"/api/jobs/{first}/file").text == "hello"
+
+
+def test_recovery_marks_running_job_interrupted(tmp_path):
+    import json
+    import sqlite3
+    from contextlib import closing
+    from ai_transcriber.web.jobs import JobManager
+
+    database = tmp_path / "jobs.sqlite3"
+    manager = JobManager(database)
+    manager.start(lambda *args: None)
+    manager.stop()
+
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("INSERT INTO jobs VALUES (?, ?, ?)", (
+            "running-id", json.dumps({
+                "id": "running-id", "filename": "note.txt", "status": "running",
+                "transcript_file": "note.txt",
+            }), "{}",
+        ))
+
+    def unexpected_restore(*args):
+        pytest.fail("A previously running job must not be replayed")
+
+    manager.start(unexpected_restore)
+    try:
+        job = manager.snapshot("running-id")
+        assert job["status"] == "interrupted"
+        assert job["transcript_file"] == "note.txt"
+        with pytest.raises(RuntimeError, match="Could not lock"):
+            JobManager(database).start(unexpected_restore)
+    finally:
+        manager.stop()
 
 
 def test_queue_status_and_failure():

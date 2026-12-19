@@ -1,6 +1,6 @@
 [project]
 name = "ai-transcriber"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local AI audio transcription tool"
 readme = "README.md"
 license = "MIT"
@@ -50,6 +50,14 @@ torchvision = [
 ]
 torchaudio = [
     { index = "pytorch-cu128", marker = "sys_platform == 'win32' and platform_machine == 'AMD64'" },
+]
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+    ".env.example", ".githooks", ".github", ".gitignore", ".python-version",
+    "benchmarks", "config.yaml", "docs", "examples", "LICENSE", "main.py",
+    "pyproject.toml", "README.md", "scripts", "src", "tests", "uv.lock",
+    "web-requirements.txt", "WEB_UI.md",
 ]
 
 [tool.hatch.build.targets.wheel]

@@ -216,7 +216,9 @@ setInterval(() => {
     if (document.visibilityState === "visible") void refreshLocalModel();
 }, 15000);
 
+let llmModelsRequest = 0;
 async function refreshLLMModels() {
+    const request = ++llmModelsRequest;
     void refreshLocalModel();
     const sel = $("llm_model");
     const custom = $("llm_model_custom");
@@ -260,6 +262,7 @@ async function refreshLLMModels() {
             `/api/llm/models?base_url=${encodeURIComponent(endpoint)}&llm_context=${encodeURIComponent(context)}`
         );
         const data = await response.json();
+        if (request !== llmModelsRequest) return;
         const models = data.models || [];
 
         sel.innerHTML = "";
@@ -315,6 +318,7 @@ async function refreshLLMModels() {
         window._pendingLLMModel = "";
         setAlert(alertEl, `Доступно моделей: ${models.length}`, "info");
     } catch (error) {
+        if (request !== llmModelsRequest) return;
         sel.innerHTML = "";
         const autoOpt = document.createElement("option");
         autoOpt.value = LLM_AUTO;
@@ -327,8 +331,10 @@ async function refreshLLMModels() {
         setLLMModel(current);
         setAlert(alertEl, `Ошибка получения моделей: ${error.message}`, "error");
     } finally {
-        sel.disabled = !$("summary").checked;
-        updateDependencies();
+        if (request === llmModelsRequest) {
+            sel.disabled = !$("summary").checked;
+            updateDependencies();
+        }
     }
 }
 
@@ -404,6 +410,10 @@ function updateDependencies() {
     setDisabled("unload_model", !summary);
 
     const send = $("send").checked;
+    $("bitrixSettings").classList.toggle("hidden", !send);
+    $("mediaSettings").classList.toggle("hidden", !isMedia);
+    $("summarySettings").classList.toggle("hidden", !summary);
+    $("advancedSettings").classList.toggle("hidden", !isMedia && !summary);
     setDisabled("send_endpoint_preset", !send);
     setDisabled("send_endpoint", !send);
     if (!send) setAlert("send_endpoint_alert", "");
@@ -424,8 +434,8 @@ function updateFileLabel(file) {
     name.textContent = file ? file.name : "Перетащите файл сюда";
     const detail = document.createElement("small");
     detail.textContent = file
-        ? `${(file.size / 1024 / 1024).toFixed(2)} МБ · ${getFileType(file)}`
-        : "Аудио, видео или текст · до 2 ГБ · нажмите для выбора";
+        ? `${(file.size / 1024 / 1024).toFixed(2)} МБ · ${({media: "Аудио или видео", text: "Текст"})[getFileType(file)] || "Неподдерживаемый формат"}`
+        : "Аудио и видео до 2 ГБ · текст до 16 МБ";
     fileLabel.append(name, document.createElement("br"), detail);
 }
 
@@ -486,6 +496,7 @@ $("device").addEventListener("change", () => {
 });
 
 fileInput.addEventListener("change", () => {
+    $("fileError").textContent = "";
     const file = fileInput.files[0];
     updateFileLabel(file);
     updateFileTypeUI(file);
@@ -513,82 +524,305 @@ dropzone.addEventListener("drop", (e) => {
     }
 });
 
+const jobSelect = $("jobSelect");
+const cancelJobButton = $("cancelJob");
+const jobStatuses = {
+    queued: "В очереди",
+    running: "Обрабатывается",
+    completed: "Готово",
+    failed: "Ошибка",
+    cancelled: "Отменена",
+    interrupted: "Прервана",
+};
+let selectedJobId = null;
+let queueTimer;
+let queueRequest = 0;
+const pageSize = 25;
+let historyOffset = 0;
+let jobActionPending = false;
+let resultKey = "";
+let previewRequest = 0;
+
+const stageLabels = {
+    transcript: "Расшифровка",
+    summary: "Саммари",
+    send: "Отправка в Bitrix24",
+};
+const stepLabels = {
+    "Loading transcription model": "Загрузка модели распознавания",
+    "Normalizing audio": "Выравнивание громкости",
+    "Transcribing": "Распознавание речи",
+    "Writing transcript": "Сохранение транскрипции",
+    "Reading transcript": "Чтение текста",
+    "Generating summary": "Подготовка саммари",
+    "Preparing bundled LLM (download if needed)": "Подготовка локальной языковой модели",
+    "Sending result": "Отправка в Bitrix24",
+};
+
+function jobStatus(job) {
+    return job.queue_position
+        ? `В очереди · позиция ${job.queue_position}`
+        : (jobStatuses[job.status] || job.status);
+}
+
 function renderJob(job) {
     $("progressCard").classList.remove("hidden");
-    const progress = job.status === "completed" ? 100 : (job.progress || 0);
-    $("progressBar").style.width = `${progress}%`;
-    $("progressText").textContent = `${progress}%`;
-    $("currentStep").textContent = job.status === "completed" ? "Готово" : (job.current_step || job.status);
-    $("logs").textContent = (job.logs || []).join("\n");
-
-    if (job.status === "running" || job.status === "queued") {
-        $("statusBadge").textContent = "В ОБРАБОТКЕ";
-    } else if (job.status === "completed") {
-        $("statusBadge").textContent = "ГОТОВО";
-    } else if (job.status === "failed") {
-        $("statusBadge").textContent = "ОШИБКА";
-    }
-
-    if (job.status === "failed" && job.error) {
-        $("currentStep").textContent = `Ошибка: ${job.error}`;
-    }
+    $("jobTitle").textContent = job.filename;
+    const running = job.status === "running";
+    const step = running
+        ? (stepLabels[job.current_step] || stageLabels[job.stage] || "Обрабатывается")
+        : jobStatus(job);
+    const unknown = ["creating", "attaching"].includes(job.bitrix_state) && !running;
+    const note = unknown
+        ? "Проверьте Bitrix24. Сервер мог принять запрос до потери связи."
+        : job.error;
+    const status = [step, !running && stageLabels[job.stage], note,
+        job.bitrix_item_id && `Карточка Bitrix24 №${job.bitrix_item_id}`,
+    ].filter(Boolean).join(" · ");
+    if ($("currentStep").textContent !== status) $("currentStep").textContent = status;
+    $("jobActivity").classList.toggle("hidden", !running);
+    const logs = (job.logs || []).join("\n");
+    if ($("logs").textContent !== logs) $("logs").textContent = logs;
+    cancelJobButton.classList.toggle("hidden", job.status !== "queued");
+    cancelJobButton.disabled = jobActionPending;
+    const retry = !unknown && ["failed", "cancelled", "interrupted"].includes(job.status);
+    $("retryJob").classList.toggle("hidden", !retry);
+    $("retryJob").disabled = jobActionPending;
+    $("retryJob").textContent = job.bitrix_state === "created" ? "Повторить прикрепление"
+        : job.summary_file && job.stage === "send" ? "Повторить отправку"
+        : job.transcript_file && job.stage === "summary" ? "Повторить саммари" : "Повторить задачу";
+    $("retryWebhookField").classList.toggle("hidden", !retry || !job.manual_webhook || job.bitrix_state === "sent");
+    renderResultLinks(job);
 }
 
-function renderResultLinks(jobId, job) {
-    const links = [];
-    if (job.transcript_file) {
-        links.push(`<a class="downloadLink" href="/api/jobs/${jobId}/file?kind=transcript" download>⬇ Скачать транскрипцию</a>`);
-    }
-    if (job.summary_file) {
-        links.push(`<a class="downloadLink" href="/api/jobs/${jobId}/file?kind=summary" download>⬇ Скачать саммари</a>`);
-    }
-    $("resultLinks").innerHTML = links.join("");
+function clearPreview() {
+    previewRequest++;
+    $("resultPreview").classList.add("hidden");
+    $("previewText").textContent = "";
+    $("previewStatus").textContent = "";
 }
 
-async function pollJob(jobId) {
+async function showPreview(url, title) {
+    clearPreview();
+    const request = previewRequest;
+    $("resultPreview").classList.remove("hidden");
+    $("previewTitle").textContent = title;
+    $("copyResult").disabled = true;
+    $("previewStatus").textContent = "Загружаем результат…";
     try {
-        const response = await fetch(`/api/jobs/${jobId}`);
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const job = await response.json();
-        renderJob(job);
-
-        if (job.status === "queued" || job.status === "running") {
-            setTimeout(() => pollJob(jobId), 700);
-            return;
-        }
-
-        startButton.disabled = false;
-        void refreshLocalModel();
-        renderResultLinks(jobId, job);
-    } catch (error) {
-        startButton.disabled = false;
-        $("statusBadge").textContent = "ОШИБКА";
-        $("currentStep").textContent = `Ошибка получения статуса: ${error.message}`;
+        const response = await fetch(url);
+        if (!response.ok) throw new Error();
+        const data = await response.json();
+        if (request !== previewRequest) return;
+        $("previewText").textContent = data.text;
+        $("previewStatus").textContent = data.truncated ? "Показан фрагмент. Полный текст доступен для скачивания." : "";
+        $("copyResult").disabled = false;
+    } catch {
+        if (request === previewRequest) $("previewStatus").textContent = "Результат недоступен.";
     }
 }
+
+$("copyResult").addEventListener("click", async () => {
+    const request = previewRequest;
+    try {
+        await navigator.clipboard.writeText($("previewText").textContent);
+        if (request === previewRequest) $("previewStatus").textContent = "Показанный текст скопирован.";
+    } catch {
+        if (request === previewRequest) $("previewStatus").textContent = "Выделите текст, чтобы скопировать вручную.";
+    }
+});
+
+function renderResultLinks(job) {
+    const key = JSON.stringify([job.id, job.transcript_file, job.summary_file]);
+    if (key === resultKey) return;
+    if (!resultKey || JSON.parse(resultKey)[0] !== job.id) clearPreview();
+    resultKey = key;
+    const actions = [];
+    for (const [kind, title] of [["transcript", "Транскрипция"], ["summary", "Саммари"]]) {
+        if (!job[`${kind}_file`]) continue;
+        const path = `/api/jobs/${encodeURIComponent(job.id)}`;
+        const preview = document.createElement("button");
+        preview.type = "button";
+        preview.textContent = title;
+        preview.addEventListener("click", () => void showPreview(`${path}/preview?kind=${kind}`, title));
+        const download = document.createElement("a");
+        download.href = `${path}/file?kind=${kind}`;
+        download.download = "";
+        download.textContent = `Скачать · ${title}`;
+        actions.push(preview, download);
+    }
+    $("resultLinks").replaceChildren(...actions);
+}
+
+async function refreshQueue() {
+    clearTimeout(queueTimer);
+    const request = ++queueRequest;
+    try {
+        const response = await fetch(`/api/jobs?limit=${pageSize + 1}&offset=${historyOffset}`);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const { jobs } = await response.json();
+        if (request !== queueRequest) return;
+
+        $("historyPrevious").classList.toggle("hidden", historyOffset === 0);
+        $("historyNext").classList.toggle("hidden", jobs.length <= pageSize);
+        jobs.splice(pageSize);
+        if (!jobs.some(job => job.id === selectedJobId)) {
+            selectedJobId = jobs[0]?.id || null;
+            $("retryWebhook").value = "";
+            $("jobActionStatus").textContent = "";
+        }
+        const options = jobs.map(job => new Option(
+            `${job.filename} — ${jobStatus(job)}`, job.id,
+        ));
+        if (!options.length) options.push(new Option("Задач пока нет", ""));
+        if (options.length !== jobSelect.options.length || options.some(
+            (option, index) => option.value !== jobSelect.options[index].value
+                || option.text !== jobSelect.options[index].text,
+        )) {
+            jobSelect.replaceChildren(...options);
+        }
+        jobSelect.disabled = !selectedJobId;
+        if (selectedJobId) {
+            jobSelect.value = selectedJobId;
+            const detail = await fetch(`/api/jobs/${selectedJobId}`);
+            if (!detail.ok) throw new Error(`HTTP ${detail.status}`);
+            const job = await detail.json();
+            if (request !== queueRequest) return;
+            renderJob(job);
+        } else {
+            $("progressCard").classList.add("hidden");
+        }
+        $("queueStatus").textContent = "";
+    } catch {
+        if (request === queueRequest) {
+            $("queueStatus").textContent = "Не удалось обновить очередь. Продолжаем попытки.";
+        }
+    } finally {
+        if (request === queueRequest) queueTimer = setTimeout(refreshQueue, 2000);
+    }
+}
+
+function selectJob(id) {
+    selectedJobId = id;
+    $("retryWebhook").value = "";
+    $("jobActionStatus").textContent = "";
+    $("progressCard").classList.add("hidden");
+    clearPreview();
+    void refreshQueue();
+}
+
+jobSelect.addEventListener("change", () => selectJob(jobSelect.value));
+$("historyPrevious").addEventListener("click", () => {
+    historyOffset = Math.max(0, historyOffset - pageSize);
+    selectJob(null);
+});
+$("historyNext").addEventListener("click", () => {
+    historyOffset += pageSize;
+    selectJob(null);
+});
+
+async function jobAction(action) {
+    if (jobActionPending) return;
+    const jobId = selectedJobId;
+    jobActionPending = true;
+    cancelJobButton.disabled = true;
+    $("retryJob").disabled = true;
+    try {
+        const body = new FormData();
+        if (action === "retry") body.set("send_endpoint", $("retryWebhook").value);
+        const response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/${action}`, {
+            method: "POST", body,
+        });
+        if (!response.ok) {
+            const data = await response.json();
+            throw new Error(response.status === 429 ? "Очередь заполнена." : data.detail);
+        }
+        if (jobId === selectedJobId) {
+            $("jobActionStatus").textContent = "";
+            $("retryWebhook").value = "";
+            if (action === "retry") historyOffset = 0;
+        }
+    } catch (error) {
+        if (jobId === selectedJobId) {
+            $("jobActionStatus").textContent = error.message || "Действие не выполнено.";
+        }
+    } finally {
+        jobActionPending = false;
+        void refreshQueue();
+    }
+}
+
+cancelJobButton.addEventListener("click", () => void jobAction("cancel"));
+$("retryJob").addEventListener("click", () => void jobAction("retry"));
+
+function uploadJob(form) {
+    return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", "/api/jobs");
+        xhr.responseType = "json";
+        xhr.upload.onprogress = event => {
+            if (event.lengthComputable) {
+                $("uploadProgress").max = event.total;
+                $("uploadProgress").value = event.loaded;
+            }
+        };
+        xhr.upload.onload = () => {
+            $("uploadStatus").textContent = "Сохраняем задачу…";
+        };
+        xhr.onerror = () => reject(new Error("Связь с сервером потеряна."));
+        xhr.onload = () => {
+            const errors = {
+                413: "Файл превышает лимит загрузки.",
+                429: "Очередь заполнена. Повторите позже.",
+                503: "Серверу не удалось сохранить задачу.",
+            };
+            if (xhr.status >= 200 && xhr.status < 300 && xhr.response?.job_id) {
+                resolve(xhr.response);
+            } else {
+                const detail = xhr.response?.detail;
+                reject(new Error(errors[xhr.status] || (typeof detail === "string" && detail)
+                    || "Не удалось добавить задачу."));
+            }
+        };
+        xhr.send(form);
+    });
+}
+
+void refreshQueue();
 
 startButton.addEventListener("click", async () => {
     const file = fileInput.files[0];
+    $("fileError").textContent = "";
+    $("uploadStatus").textContent = "";
     if (!file) {
-        alert("Сначала выберите аудио, видео или текстовый файл.");
+        $("fileError").textContent = "Выберите аудио, видео или текстовый файл.";
+        fileInput.focus();
         return;
     }
 
     const type = getFileType(file);
     if (type === "unknown") {
-        alert("Формат не поддерживается. Выберите аудио, видео или TXT/MD/LOG.");
+        $("fileError").textContent = "Формат не поддерживается. Выберите аудио, видео или текст.";
         return;
     }
 
-    if (file.size === 0 || file.size > 2 * 1024 ** 3) {
-        alert("Выберите непустой файл размером до 2 ГБ.");
+    const maxSize = type === "text" ? 16 * 1024 ** 2 : 2 * 1024 ** 3;
+    if (file.size === 0 || file.size > maxSize) {
+        $("fileError").textContent = `Выберите непустой файл размером до ${type === "text" ? "16 МБ" : "2 ГБ"}.`;
+        fileInput.focus();
         return;
     }
     if ($("send").checked && (!$("summary").checked || !getValue("send_endpoint").trim())) {
-        alert("Для отправки включите саммари и укажите вебхук.");
+        setAlert("send_endpoint_alert", "Укажите вебхук для отправки.", "error");
         return;
     }
     updateFileTypeUI(file);
+    if ($("summary").checked && $("summary_prompt_type").value === "custom" && !$("custom_prompt").value.trim()) {
+        $("advancedSettings").open = true;
+        $("uploadStatus").textContent = "Введите свою инструкцию для саммари.";
+        $("custom_prompt").focus();
+        return;
+    }
 
     const form = new FormData();
     form.append("file", file);
@@ -605,25 +839,25 @@ startButton.addEventListener("click", async () => {
     }
 
     startButton.disabled = true;
-    $("statusBadge").textContent = "ЗАПУСК";
-    $("resultLinks").innerHTML = "";
-    $("logs").textContent = "";
-    $("progressCard").classList.remove("hidden");
-    $("progressBar").style.width = "0%";
-    $("progressText").textContent = "0%";
-    $("currentStep").textContent = "Запуск...";
-
-    await saveConfig();
+    $("uploadStatus").textContent = "Загружаем файл…";
+    $("uploadProgress").removeAttribute("value");
+    $("uploadProgress").classList.remove("hidden");
 
     try {
-        const response = await fetch("/api/jobs", { method: "POST", body: form });
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.detail || "Failed to create job");
-        pollJob(data.job_id);
+        const data = await uploadJob(form);
+        if (fileInput.files[0] === file) {
+            fileInput.value = "";
+            $("advancedSettings").open = false;
+            updateFileLabel(null);
+            updateFileTypeUI(null);
+        }
+        historyOffset = 0;
+        selectJob(data.job_id);
+        $("uploadStatus").textContent = "Задача добавлена.";
     } catch (error) {
+        $("uploadStatus").textContent = error.message;
+    } finally {
+        $("uploadProgress").classList.add("hidden");
         startButton.disabled = false;
-        $("statusBadge").textContent = "ОШИБКА";
-        $("currentStep").textContent = `Ошибка: ${error.message}`;
-        alert(error.message);
     }
 });

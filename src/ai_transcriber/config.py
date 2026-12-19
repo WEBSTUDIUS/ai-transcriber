@@ -3,8 +3,12 @@ import os
 from pathlib import Path
 
 from dotenv import load_dotenv
+
+from ai_transcriber.web.launcher import default_data_directory
+
 dotenv_path = Path(__file__).resolve().parent.parent.parent / ".env"
 load_dotenv(dotenv_path)
+load_dotenv(default_data_directory() / ".env")
 
 # Loading an existing .bin alignment model must not start a non-daemon
 # Transformers conversion job against an external Hugging Face service.

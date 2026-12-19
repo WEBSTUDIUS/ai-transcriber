@@ -207,7 +207,8 @@ The CLI writes `transcript.json` and `transcript.txt` next to the source file, a
 ```bash
 ai-transcriber doctor          # environment checks
 ai-transcriber summarize FILE  # summarize an existing transcript (asks for LLM model)
-ai-transcriber web             # start the Web UI
+ai-transcriber launch          # start the Web UI and open the browser
+ai-transcriber shortcut        # create a desktop launcher
 ai-transcriber get_token       # show whether HF_TOKEN is set
 ai-transcriber version         # show version
 ```
@@ -217,8 +218,9 @@ ai-transcriber version         # show version
 ## Web UI
 
 ```bash
-ai-transcriber web                                  # http://127.0.0.1:8000
-ai-transcriber web --host 0.0.0.0 --port 8080        # expose on LAN
+ai-transcriber launch                              # open http://127.0.0.1:8000
+ai-transcriber shortcut                            # create a desktop launcher
+ai-transcriber web                                 # run the server in this terminal
 ```
 
 ### What you can do
@@ -227,13 +229,13 @@ ai-transcriber web --host 0.0.0.0 --port 8080        # expose on LAN
 - **Transcribe**: model, backend (auto / WhisperX / faster-whisper), device (auto / CPU / CPU+MPS / CUDA), language, compute type, audio normalization.
 - **Summarize**: prompt type (meeting / call / custom), custom prompt, LLM endpoint and model.
 - **Send**: pick a preset webhook or type a URL manually.
-- **Track** jobs live: progress, step, logs, and download the transcript/summary when done.
+- **Track** queue position and processing stage. Preview, copy and download the transcript and summary as soon as each is available.
 
 ### Behaviour notes
 
-- UI state is persisted to `data/web_config.json` and restored on the next visit.
-- Tasks run **serially** (one at a time) — parallel pipelines would exhaust memory on 16 GB machines.
-- Jobs run one at a time, with at most 20 active/queued jobs; a full queue returns HTTP 429. Cleanup retains active jobs and the latest five uploads/output directories.
+- The SQLite queue and results survive server restarts. The worker runs one job at a time, and a full queue (20 jobs including the running job) returns HTTP 429.
+- Retry reuses saved results. Bitrix24 retries use the confirmed item ID and stop when the previous remote outcome is uncertain.
+- Finished jobs and files expire after 30 days by default. See [Web UI usage](WEB_UI.md) for retention, data location, and launcher settings.
 - `faster-whisper` backend: diarization is always skipped (a warning is shown if you enable it).
 - Sending to a webhook **requires** the summary step to be enabled (the summary text is part of the created Bitrix item).
 - If the configured LLM endpoint is unreachable, the bundled **llama.cpp + Qwen3-4B-Instruct-2507** server is started automatically for the summary (no extra config).
@@ -241,7 +243,8 @@ ai-transcriber web --host 0.0.0.0 --port 8080        # expose on LAN
 ### Where files go
 
 ```text
-data/
+<data directory>/
+  web_jobs.sqlite3    # queue and saved job statuses
   web_config.json     # persisted UI configuration
   web_uploads/        # uploaded source files
   web_outputs/<job>/
@@ -255,7 +258,11 @@ data/
 | Endpoint | Purpose |
 |---|---|
 | `POST /api/jobs` | Create a job (multipart upload + form options). |
-| `GET /api/jobs/{id}` | Job status, progress, logs. |
+| `GET /api/jobs` | Paginated queue and history. |
+| `GET /api/jobs/{id}` | Job status, processing stage and logs. |
+| `POST /api/jobs/{id}/cancel` | Cancel a waiting job. |
+| `POST /api/jobs/{id}/retry` | Retry a failed, cancelled or interrupted job. |
+| `GET /api/jobs/{id}/preview?kind=transcript\|summary` | Read a bounded text preview. |
 | `GET /api/jobs/{id}/file?kind=transcript\|summary` | Download result files. |
 | `GET/POST /api/config` | Read/write persisted UI configuration. |
 | `GET /api/llm/models?base_url=...` | List models from the LLM endpoint (fills the datalist). |
@@ -471,7 +478,7 @@ data/                        # runtime data (uploads, outputs, config) — git-i
 - Activate the local secret check after cloning: `git config core.hooksPath .githooks`.
 - Run `python3 scripts/check_secrets.py` to scan staged files, or add `--history HEAD` to scan reachable history. The check rejects environment/private-key files and common token formats without printing their values. GitHub Actions also runs it; it is a heuristic, so review diffs before publishing.
 - Preset webhook secrets stay server-side. `data/web_config.json` never contains webhook URLs. Manual URLs are used for the current job only; put reusable URLs in `.env` (`WEBHOOK_CUSTOM` or the other presets). Preferences are created with owner-only permissions on POSIX.
-- Browser requests from foreign origins are rejected. The Web UI still has no user authentication; keep it on a trusted network.
+- Browser requests from foreign origins are rejected. The release targets local use on loopback. Shared installations need authentication and per-user access controls.
 
 ---
 
